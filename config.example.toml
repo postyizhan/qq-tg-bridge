@@ -1,0 +1,76 @@
+
+# qq-tg-bridge 配置示例
+# 复制到 ~/.config/tgqq/bridge.toml 后按实际情况修改，然后 chmod 600。
+# bot token 建议放单独文件（tg_token_file），不要写进这里。
+
+qq_ws_url = "ws://127.0.0.1:3001"      # LLBot 的 OneBot 11 正向 WS
+bot_uin = 0                            # 填桥用的 QQ 号，用于忽略其自身消息
+
+tg_token_file = "~/.config/tgqq/token" # 里面只有一行 bot token
+tg_bot_id = 0                          # 可填令牌冒号前的数字 ID；0 由首次正式发送器绑定
+tg_api_base = "https://api.telegram.org"
+tg_poll_timeout = 30
+split_tg_to_qq = false                 # 拆分回传总开关，另需逐条批准路由和 TG 成员 ID
+
+# true 时仍抓取 QQ 图片原件并写本地归档；模拟任务不会在正式模式自动补发。
+dry_run = true
+
+max_text = 3500                        # QQ → TG 分片长度（至少 200），TG → QQ 截断长度
+
+# 按需增删 [[routes]]，并替换示例群号。启用的路由都会在本地归档 QQ 消息。
+[[routes]]
+qq_group_id = 100000001
+tg_chat_id = -1000000000001             # TG 私有 SuperGroup
+direction = "qq_to_tg"                 # 拆分回传需显式设为 "tg_to_qq" 或 "both"
+tg_allowed_user_ids = []                # 拆分回传需填写允许发言的 TG 用户数字 ID
+tg_topic_live = 0                       # 0 = 不指定话题
+tg_topic_history = 0                    # 手动 --mirror 的话题，0 = 使用 tg_topic_live
+backfill = true
+show_sender = true
+enabled = false                        # 替换示例 ID 后再启用
+
+[[routes]]
+qq_group_id = 100000002
+tg_chat_id = -1000000000001             # 同一个 SuperGroup 的另一个话题
+direction = "qq_to_tg"
+tg_topic_live = 12
+tg_topic_history = 0
+backfill = true
+show_sender = false
+enabled = false                        # 替换群号和话题 ID 后启用
+
+[media]
+max_store_bytes = 20971520              # QQ 图片实际下载字节上限，20 MiB
+max_store_video_bytes = 52428800        # 50 MiB
+keep_originals = true                  # false 时记录新图片的禁用状态，跳过下载
+
+[storage]
+root = "~/.local/state/tgqq/archive"    # 归档根由运行用户持有，权限 0700；演练推荐独立根目录
+soft_limit_gb = 20                     # 去重后原件告警阈值，0 关闭此阈值；另监测 64 MiB WAL 预留
+hard_limit_gb = 40                      # 去重后图片原件总量上限，单位 GiB
+retention_days = 0                     # 仅支持 0；无引用文件的隔离与清除见 deploy/README.md
+
+[outbox]
+max_backlog = 5000                     # TG 镜像待办告警水位，达到后暂停可选历史镜像
+max_retry = 8                          # 临时故障的自动重试上限，不含首次尝试
+late_after_seconds = 300               # 实时、历史各自最旧的待办达到此年龄时告警
+
+[ratelimit]
+tg_per_chat_per_min = 20               # 每 bot、每个 TG 聊天的滚动分钟限额，话题共用
+tg_global_per_sec = 30                 # 每 bot 的滚动秒限额
+tg_history_per_sec = 5                 # 历史镜像的额外滚动秒限额，同时计入以上两项
+qq_per_group_per_min = 10              # TG → QQ 每个 QQ 群的持续发送节奏
+
+[archive]
+target_kind = "supergroup"
+allow_backfill = true
+backfill_page_size = 50                 # 每次 OneBot 历史调用的消息数，1–200
+backfill_interval_seconds = 1          # 两次历史调用的最小间隔，0.1–300 秒
+backfill_max_backlog = 1000            # 启用路由的历史待办达到此值后暂停取下一页
+auto_gap_repair = false                # 已观察到恢复的风险区间可选补抓，仅本地归档
+gap_repair_max_pages = 20              # 每群每个风险区间的页数上限，1–1000
+expand_forwards = false                # 仅兼容能按群验证响应的 OneBot get_forward_msg
+forward_max_depth = 3                  # 根转发计为第 1 层，范围 1–5
+forward_max_nodes = 32                 # 每次展开最多归档的节点数，范围 1–64
+forward_max_bytes = 65536              # 每次尝试累计响应数据字节数，范围 1024–262144
+forward_timeout_seconds = 5            # 单次尝试含嵌套查询的总预算，范围 1–30

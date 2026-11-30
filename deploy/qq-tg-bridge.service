@@ -1,0 +1,16 @@
+[Unit]
+Description=QQ <-> Telegram message bridge (LLBot OneBot 11 -> Telegram Bot API)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/code/qq-tg-bridge
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/code/qq-tg-bridge/.venv/bin/python %h/code/qq-tg-bridge/bridge.py %h/.config/tgqq/bridge.toml
+Restart=always
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

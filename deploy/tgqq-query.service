@@ -1,0 +1,30 @@
+[Unit]
+Description=Optional local read-only QQ archive query
+
+[Service]
+Type=simple
+User=tgqq
+Group=tgqq
+UMask=0077
+RuntimeDirectory=tgqq-query
+RuntimeDirectoryMode=0700
+WorkingDirectory=/opt/tgqq
+ExecStart=/usr/bin/python3 -B /opt/tgqq/archive_query.py --socket /run/tgqq-query/query.sock serve --archive-root /var/lib/tgqq/archive
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGINT
+SuccessExitStatus=130
+TimeoutStopSec=20s
+NoNewPrivileges=yes
+LimitCORE=0
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+ReadOnlyPaths=-/var/lib/tgqq
+InaccessiblePaths=-/etc/tgqq
+
+[Install]
+WantedBy=multi-user.target

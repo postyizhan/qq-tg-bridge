@@ -1,0 +1,31 @@
+[Unit]
+Description=QQ archive receiver
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tgqq
+Group=tgqq
+UMask=0077
+StateDirectory=tgqq
+StateDirectoryMode=0700
+WorkingDirectory=/opt/tgqq
+ExecStart=/usr/bin/python3 -B /opt/tgqq/split_bridge.py receive /etc/tgqq/bridge.toml
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+NoNewPrivileges=yes
+LimitCORE=0
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/tgqq
+InaccessiblePaths=-/etc/tgqq/token
+
+[Install]
+WantedBy=multi-user.target
