@@ -114,6 +114,30 @@ class ReverseConfigTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 route(tg_allowed_user_ids=members)
 
+    def test_wildcard_allow_list_accepts_every_human_sender(self):
+        wildcard = route(tg_allowed_user_ids=["*"])
+        self.assertTrue(wildcard.tg_allow_all_users)
+        self.assertEqual(wildcard.tg_allowed_user_ids, ())
+        self.assertTrue(wildcard.has_tg_senders)
+        self.assertTrue(wildcard.allows_tg_user(MEMBER))
+        self.assertTrue(wildcard.allows_tg_user(MEMBER + 10_000))
+        self.assertIsNone(split_bridge.config_problem(config(routes=[wildcard]), is_sender=False))
+        explicit = route(tg_allowed_user_ids=[MEMBER], tg_allow_all_users=True)
+        self.assertTrue(explicit.allows_tg_user(MEMBER + 10_000))
+        self.assertIsNone(split_bridge.config_problem(config(routes=[explicit]), is_sender=False))
+        mixed = route(tg_allowed_user_ids=[MEMBER, "*"])
+        self.assertEqual(mixed.tg_allowed_user_ids, (MEMBER,))
+        self.assertTrue(mixed.tg_allow_all_users)
+        narrow = route(tg_allowed_user_ids=[MEMBER])
+        self.assertFalse(narrow.allows_tg_user(MEMBER + 1))
+        for broken in (["**"], [MEMBER, "*", MEMBER], [{"id": MEMBER}]):
+            with self.assertRaises(ValueError):
+                route(tg_allowed_user_ids=broken)
+        with self.assertRaises(ValueError):
+            route(tg_allow_all_users="yes")
+        self.assertNotEqual(reverse.policy_id(config(routes=[wildcard])),
+                            reverse.policy_id(config(routes=[narrow])))
+
     def test_disabled_drafts_and_forward_only_do_not_activate_polling(self):
         cfg = config(routes=[route(direction="qq_to_tg"),
                              route(qq_group_id=GROUP + 1, enabled=False, tg_allowed_user_ids=[])])
@@ -198,6 +222,22 @@ class ReverseTest(unittest.IsolatedAsyncioTestCase):
                    {"author_signature": "synthetic"}]
         result = self.reverse.ingest(BOT, cursor, [update(i, self.now, **flags) for i, flags in enumerate(proxies, 29)])
         self.assertEqual((result["queued"], result["filtered"]), (0, {"forward_or_proxy": len(proxies)}))
+
+    def test_wildcard_route_accepts_strangers_but_still_rejects_bots(self):
+        self.open(config(routes=[route(tg_allowed_user_ids=["*"])]))
+        cursor = self.start()
+        self.now += 1000
+        result = self.reverse.ingest(BOT, cursor, [
+            update(30, self.now, user=MEMBER + 500),
+            update(31, self.now, user=MEMBER + 501),
+            update(32, self.now, user=BOT),
+            update(33, self.now, user=MEMBER + 502, bot=True),
+        ])
+        self.assertEqual(result["queued"], 2)
+        self.assertEqual(result["filtered"], {"unauthorized_sender": 2})
+        self.assertEqual([job["tg_sender_id"] for job in self.jobs()],
+                         [MEMBER + 500, MEMBER + 501])
+        self.assertTrue(all(job["tg_sender_id"] not in (BOT, MEMBER + 502) for job in self.jobs()))
 
     async def test_poller_uses_server_retry_minimum_without_network(self):
         telegram = SimpleNamespace(cfg=config(tg_token=f"{BOT}:synthetic"))

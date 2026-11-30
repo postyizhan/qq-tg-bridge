@@ -68,6 +68,7 @@ class Route:
     show_sender: bool = True
     enabled: bool = True
     tg_allowed_user_ids: tuple[int, ...] = ()
+    tg_allow_all_users: bool = False
 
     def __post_init__(self) -> None:
         direction = self.direction.strip().lower() if isinstance(self.direction, str) else self.direction
@@ -82,14 +83,30 @@ class Route:
             value = getattr(self, key)
             if not tg_egress.valid_int(value, minimum=0):
                 raise ValueError(f"{key} 必须是非负整数")
-        for key in ("backfill", "show_sender", "enabled"):
+        for key in ("backfill", "show_sender", "enabled", "tg_allow_all_users"):
             if not isinstance(getattr(self, key), bool):
                 raise ValueError(f"{key} 必须是布尔值")
         members = self.tg_allowed_user_ids
-        if (not isinstance(members, (list, tuple)) or len(members) > 256
+        if not isinstance(members, (list, tuple)):
+            raise ValueError("tg_allowed_user_ids 必须是列表")
+        # "*" 表示放行该群全部人类用户（机器人账号与自身仍被拒绝）。写成
+        # tg_allowed_user_ids = ["*"] 或 tg_allow_all_users = true 都等价。
+        wildcard = any(member == "*" for member in members)
+        members = tuple(member for member in members if member != "*")
+        if (len(members) > 256
                 or any(not tg_egress.valid_int(member) for member in members) or len(set(members)) != len(members)):
-            raise ValueError("tg_allowed_user_ids 必须是最多 256 个不重复的正整数用户 ID")
+            raise ValueError("tg_allowed_user_ids 必须是最多 256 个不重复的正整数用户 ID（或用 \"*\" 放行全部）")
         object.__setattr__(self, "tg_allowed_user_ids", tuple(sorted(members)))
+        if wildcard:
+            object.__setattr__(self, "tg_allow_all_users", True)
+
+    def allows_tg_user(self, user_id: int) -> bool:
+        """该 TG 发送者是否获准回传到 QQ。"""
+        return self.tg_allow_all_users or user_id in self.tg_allowed_user_ids
+
+    @property
+    def has_tg_senders(self) -> bool:
+        return self.tg_allow_all_users or bool(self.tg_allowed_user_ids)
 
     @property
     def allows_qq_to_tg(self) -> bool:

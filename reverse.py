@@ -97,8 +97,8 @@ def settings_problem(cfg: Config) -> str | None:
     if not cfg.split_tg_to_qq:
         return "拆分回传路由需要 split_tg_to_qq = true"
     for route in cfg.tg_routes.values():
-        if route.tg_chat_id >= 0 or not route.tg_allowed_user_ids:
-            return "拆分回传路由需要群聊目标和非空的 tg_allowed_user_ids"
+        if route.tg_chat_id >= 0 or not route.has_tg_senders:
+            return "拆分回传路由需要群聊目标和非空的 tg_allowed_user_ids（或 tg_allow_all_users）"
     for route in cfg.qq_routes.values():
         reverse = cfg.tg_routes.get(route.history_target)
         if route.allows_qq_to_tg and route.backfill and reverse is not None and reverse != route:
@@ -121,7 +121,8 @@ def _digest(value):
 
 def _route_policies(cfg):
     stream = _digest(cfg.tg_api_base.rstrip("/"))
-    return {route.qq_group_id: _digest((stream, route.live_target, route.tg_allowed_user_ids))
+    return {route.qq_group_id: _digest((stream, route.live_target, route.tg_allowed_user_ids,
+                                        route.tg_allow_all_users))
             for route in cfg.tg_routes.values()}
 
 
@@ -331,7 +332,7 @@ class ReverseDelivery:
             return "forward_or_proxy"
         sender = message.get("from")
         if (not isinstance(sender, dict) or sender.get("is_bot") is not False or not valid_int(sender.get("id"))
-                or sender["id"] == bot or sender["id"] not in route.tg_allowed_user_ids):
+                or sender["id"] == bot or not route.allows_tg_user(sender["id"])):
             return "unauthorized_sender"
         group = route.qq_group_id
         chat, topic = route.live_target
@@ -387,7 +388,7 @@ class ReverseDelivery:
     def _authorized(self, job):
         route = self.groups.get(job["group_id"])
         if (route is None or route.live_target != (job["tg_chat_id"], job["tg_topic_id"])
-                or job["tg_sender_id"] not in route.tg_allowed_user_ids):
+                or not route.allows_tg_user(job["tg_sender_id"])):
             return False
         policy = self.db.execute("""
             SELECT generation, policy FROM tg_reverse_routes WHERE group_id = ? AND activated_after IS NOT NULL
@@ -428,7 +429,8 @@ class ReverseDelivery:
                 mapped = self.store.relations.qq_reply(group, route.live_target, job["bot_id"], reply)
                 actor = reply.get("sender_id")
                 eligible = (reply.get("is_bot") is True and actor == job["bot_id"]
-                            or reply.get("is_bot") is False and actor in route.tg_allowed_user_ids)
+                            or reply.get("is_bot") is False and isinstance(actor, int)
+                            and route.allows_tg_user(actor))
                 if mapped is None and eligible and now < job["created_at"] + REVERSE_REPLY_WAIT_MS:
                     return None
                 self.store.relations.resolve_reverse_reply(job["id"], mapped)
