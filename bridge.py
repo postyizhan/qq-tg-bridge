@@ -131,7 +131,7 @@ class Config:
     display_timezone: str = "Asia/Shanghai"
     hashtag_sender: bool = False          # 是否给发送者加聚合话题标签
     hashtag_group: bool = False           # 是否给群名加聚合话题标签
-    id_prefix: str = "＃"                  # 归档编号前缀（全角井号：看起来像 #，但不会被当成话题标签）
+    id_prefix: str = "#"                   # 归档编号前缀：主人要求 # 直接挨着数字，方便点开/复制
     qq_group_id: int = 0
     bot_uin: int = 0
     tg_token: str = ""
@@ -348,11 +348,11 @@ def _tagify(text: str) -> str:
 def _archive_parts(message, show_sender: bool, max_text: int, *,
                    group_label: str | None = None, tz_name: str | None = None,
                    hashtag_sender: bool = False, hashtag_group: bool = False,
-                   id_prefix: str = "＃", redact=None) -> list[str]:
+                   id_prefix: str = "#", redact=None) -> list[str]:
     """Split along code point boundaries within Telegram's UTF-16 budget.
 
-    Heading is human-first (`[11-30 08:59] 发送者 · 群名 · #短ID`) so it stays
-    searchable in a Telegram client, with the archive id kept short.
+    Heading is human-first (`[11-30 08:59] #发送者 · 群名 · #短ID`) so both the
+    sender and the archive id are clickable Telegram hashtags.
     """
     tz = timezone.utc
     if tz_name:
@@ -367,23 +367,17 @@ def _archive_parts(message, show_sender: bool, max_text: int, *,
         stamp += "(接收)"
     project = redact or (lambda text: text)
     bits = []
-    tags: list[str] = []
     if show_sender:
-        label = project(" ".join(message["sender_label"].split()))[:40]
-        bits.append(label)
-        if hashtag_sender and label:
-            tags.append("#" + _tagify(label))
+        raw = project(" ".join(message["sender_label"].split()))[:40]
+        # 开启 hashtag_sender 时把 # 直接加在名字上（空格/标点转下划线），
+        # 这样点名字就是一个真正的话题标签，能搜到这个人的全部发言。
+        bits.append("#" + _tagify(raw) if (hashtag_sender and raw) else raw)
     group_text = project(" ".join(group_label.split()))[:80] if isinstance(group_label, str) else ""
     group_text = group_text or str(message["group_id"])
-    bits.append(group_text)
-    if hashtag_group and group_label:
-        tags.append("#" + _tagify(group_text))
-    # 归档编号不是话题标签：每条消息的编号都不同，做成 #tag 没有任何检索价值
-    # （点了只会搜到它自己），所以用非标签写法，供 Hermes / 人工引用。
+    bits.append("#" + _tagify(group_text) if (hashtag_group and group_label) else group_text)
+    # 归档编号紧贴 #，点开/复制都是完整标签（主人 2026-11-30 明确要求这种写法）
     bits.append(id_prefix[:32] + message["archive_key"][:8])
     heading = f"[{stamp}] " + " · ".join(b for b in bits if b)
-    if tags:
-        heading += "\n" + " ".join(dict.fromkeys(tags))
     if message["is_backfill"]:
         heading = "[历史] " + heading
 

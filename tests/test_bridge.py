@@ -226,5 +226,42 @@ class TestTelegramMessageId(unittest.TestCase):
         self.assertEqual(self.event(params=params, message_thread_id=12), 900)
 
 
+class TestArchiveHeading(unittest.TestCase):
+    """标题行格式：https://t.me 客户端里 #名字 和 #编号 都要是能点的话题标签。"""
+
+    def message(self, **changes):
+        return {"source_at": 1_800_000_000_000, "time_origin": "qq", "sender_label": "南川 北鱼",
+                "group_id": 990661, "is_backfill": 0, "body": "正文",
+                "archive_key": "f4d8d549deadbeef"} | changes
+
+    def heading(self, message=None, **kwargs):
+        parts = bridge._archive_parts(message or self.message(), True, 3500,
+                                      group_label="Modded MITE", tz_name="Asia/Shanghai",
+                                      id_prefix="#", **kwargs)
+        return parts[0]
+
+    def test_sender_and_id_hashtags_sit_inline(self):
+        text = self.heading(hashtag_sender=True)
+        first = text.split("\n")[0]
+        self.assertRegex(first, r"^\[\d\d-\d\d \d\d:\d\d\] #南川_北鱼 · Modded MITE · #f4d8d549$")
+        self.assertNotIn("＃", text)
+        # 名字标签不再另起一行重复
+        self.assertEqual(text.count("南川"), 1)
+
+    def test_names_are_left_alone_when_hashtags_are_off(self):
+        first = self.heading().split("\n")[0]
+        self.assertIn("南川 北鱼", first)
+        self.assertIn("#f4d8d549", first)
+        self.assertNotIn("#南川", first)
+
+    def test_group_hashtag_is_optional_and_tagified(self):
+        first = self.heading(hashtag_group=True).split("\n")[0]
+        self.assertIn("#Modded_MITE", first)
+
+    def test_backfill_prefix_survives(self):
+        first = self.heading(self.message(is_backfill=1), hashtag_sender=True).split("\n")[0]
+        self.assertTrue(first.startswith("[历史] ["), first)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
