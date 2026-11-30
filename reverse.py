@@ -186,8 +186,13 @@ def _qq_result(reply, group):
             returned_group = data.get("group_id", group)
             if not valid_int(returned_group) or returned_group != group or data.get("message_type", "group") != "group":
                 return "uncertain", "qq_unverified_response", None
-        if status == "ok" and code == 0 and isinstance(data, dict) and valid_int(data.get("message_id")):
-            return "confirmed", None, data["message_id"]
+        if status == "ok" and code == 0 and isinstance(data, dict):
+            message_id = data.get("message_id")
+            # LLBot 的群消息 id 可能是负数（QQ 内部 int64，实测 -911480163），
+            # qq_reverse_jobs.qq_message_id 只允许正数，所以负 id 记为已确认但不落 id，
+            # 不去为了存它而放宽表约束（那样会连旧归档的语义一起改）。
+            if type(message_id) is int and message_id != 0:
+                return "confirmed", None, message_id if message_id > 0 else None
         if status == "failed" and (data is None or isinstance(data, dict) and "message_id" not in data):
             if code == 429:
                 return "pending", "qq_throttled", None
@@ -484,7 +489,7 @@ class ReverseDelivery:
     def _finish(self, job, state, reason, message_id=None):
         now = self.clock()
         with self.store.transaction():
-            if state == "confirmed":
+            if state == "confirmed" and message_id is not None:
                 if self.db.execute("SELECT 1 FROM msg_map WHERE group_id = ? AND qq_message_id = ?",
                                    (job["group_id"], message_id)).fetchone() is not None:
                     raise sqlite3.IntegrityError("QQ mapping conflicts with an existing scene")

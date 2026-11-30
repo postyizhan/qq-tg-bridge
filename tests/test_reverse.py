@@ -100,6 +100,33 @@ async def peer(server, **writer_options):
         await asyncio.wait_for(worker, 1)
 
 
+class QQResultTest(unittest.TestCase):
+    """LLBot 群消息 id 实测会是负数，不能让这种回执被当成“不确定”。"""
+
+    def test_negative_message_id_confirms_without_storing_it(self):
+        reply = {"status": "ok", "retcode": 0, "data": {"message_id": -911480163}, "message": "", "echo": "p"}
+        self.assertEqual(reverse._qq_result(reply, GROUP), ("confirmed", None, None))
+
+    def test_positive_message_id_is_kept(self):
+        reply = {"status": "ok", "retcode": 0, "data": {"message_id": 252357961}}
+        self.assertEqual(reverse._qq_result(reply, GROUP), ("confirmed", None, 252357961))
+
+    def test_zero_missing_or_foreign_group_stays_uncertain(self):
+        for reply in ({"status": "ok", "retcode": 0, "data": {"message_id": 0}},
+                      {"status": "ok", "retcode": 0, "data": {}},
+                      {"status": "ok", "retcode": 0, "data": {"message_id": True}},
+                      {"status": "ok", "retcode": 0, "data": {"message_id": 17, "group_id": GROUP + 1}},
+                      {"status": "ok", "retcode": 0, "data": {"message_id": 17, "message_type": "private"}},
+                      {"status": "failed", "retcode": 500, "data": None}):
+            self.assertEqual(reverse._qq_result(reply, GROUP), ("uncertain", "qq_unverified_response", None))
+
+    def test_throttle_and_rejection_codes_are_classified(self):
+        self.assertEqual(reverse._qq_result({"status": "failed", "retcode": 429, "data": None}, GROUP),
+                         ("pending", "qq_throttled", None))
+        self.assertEqual(reverse._qq_result({"status": "failed", "retcode": 1404, "data": None}, GROUP),
+                         ("rejected", "qq_rejected", None))
+
+
 class ReverseConfigTest(unittest.TestCase):
     def test_split_reverse_needs_explicit_switch_route_and_member_ids(self):
         accepted = config()
