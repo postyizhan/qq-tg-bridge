@@ -113,3 +113,11 @@ TMPDIR=/tmp python3 -B -m unittest discover -s tests -q
 - Non-image QQ media requires explicit HTTPS hosts in `media.trusted_origins` or `media.resolve_file_ids = true` (plus `media.export_root` for local exports); otherwise only metadata and failure reasons are stored.
 - Opt-in merged forward expansion (`archive.expand_forwards = true`) requires an OneBot gateway whose `get_forward_msg` returns group-scoped responses matching the expected group and forward ID.
 - The legacy `bridge.py` entry point supports `qq_to_tg` routes only and does not provide the split delivery, backfill, egress, or reverse IPC sockets.
+
+## License
+
+[PolyForm Noncommercial License 1.0.0](LICENSE.md) — see `LICENSE.md` for the full text.
+
+You may use, change and share this software for **any noncommercial purpose**, including personal
+projects, research, study and use by nonprofit organizations. **Commercial use is not licensed.**
+If you want to use it commercially, ask the author for a separate license first.
