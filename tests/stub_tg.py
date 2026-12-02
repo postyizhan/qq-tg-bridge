@@ -54,8 +54,22 @@ async def record(request: web.Request) -> web.Response:
             body[part.name] = {"filename": part.filename, "bytes": size, "sha256": digest.hexdigest()}
     else:
         body = await request.json()
-    SENT.append({"method": request.match_info["method"], "params": body, "ts": time.time()})
-    return web.json_response({"ok": True, "result": {"message_id": len(SENT)}})
+    method = request.match_info["method"]
+    base_id = sum(len(item.get("message_ids", [1])) for item in SENT) + 1
+    if method == "sendMediaGroup":
+        items = json.loads(body["media"])
+        chat_id = int(body["chat_id"])
+        topic = int(body["message_thread_id"]) if "message_thread_id" in body else None
+        msg_ids = list(range(base_id, base_id + len(items)))
+        SENT.append({"method": method, "params": body, "ts": time.time(), "message_ids": msg_ids})
+        result = [
+            {"message_id": mid, "chat": {"id": chat_id},
+             **({"message_thread_id": topic} if topic is not None else {})}
+            for mid in msg_ids
+        ]
+        return web.json_response({"ok": True, "result": result})
+    SENT.append({"method": method, "params": body, "ts": time.time(), "message_ids": [base_id]})
+    return web.json_response({"ok": True, "result": {"message_id": base_id}})
 
 
 async def get_file(request: web.Request) -> web.Response:
@@ -99,7 +113,7 @@ def make_app() -> web.Application:
     app = web.Application()
     app.router.add_post("/bot{token}/getMe", get_me)
     app.router.add_post("/bot{token}/getUpdates", get_updates)
-    app.router.add_post("/bot{token}/{method:sendMessage|sendPhoto|sendDocument}", record)
+    app.router.add_post("/bot{token}/{method:sendMessage|sendPhoto|sendDocument|sendVideo|sendMediaGroup}", record)
     app.router.add_post("/bot{token}/getFile", get_file)
     app.router.add_get("/file/bot{token}/{tail:.*}", file_dl)
     app.router.add_post("/_inject", inject)

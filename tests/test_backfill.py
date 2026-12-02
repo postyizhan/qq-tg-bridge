@@ -451,21 +451,50 @@ class BackfillTest(unittest.IsolatedAsyncioTestCase):
     async def test_live_topic_fallback_and_media_reply_to_history_anchor(self):
         self.routes = [Route(GROUP, CHAT, "qq_to_tg", tg_topic_live=7)]
         self.reopen()
-        self.start(limit=1, mirror=True)
-        event = row(9)
-        event["message"].append({"type": "image", "data": {"url": "https://multimedia.nt.qq.com.cn/fixture"}})
-        self.api.call.return_value = response(event)
+        self.start(limit=2, mirror=True)
+        # 1) 短文单图历史消息：合并为带 [历史] caption 的 sendPhoto 锚（回落 live 话题 7）
+        short_event = row(9)
+        short_event["message"].append({"type": "image", "data": {"url": "https://multimedia.nt.qq.com.cn/fixture"}})
+        # 2) 长文带图历史消息（超 max_text=200）：不合并，独立 send_media 必须回复历史文本锚且仍在话题 7
+        long_event = row(8, body="长历史正文" * 60)
+        long_event["message"].append({"type": "image", "data": {"url": "https://multimedia.nt.qq.com.cn/fixture?n=2"}})
+        self.api.call.return_value = response(short_event, long_event)
         await self.step()
         await self.store_image_for_test()
+        await self.store_image_for_test()
         self.assertTrue(self.store.egress.bind(100091, 0))
-        anchor, spec = self.bridge._claim_tg_job((GROUP,), 100091)
-        self.assertEqual(spec["params"]["message_thread_id"], 7)
-        self.assertTrue(self.bridge._start_tg_job(anchor))
-        self.assertTrue(self.bridge._finish_tg_job(anchor, spec, {"message_id": 901, "topic": 7}))
-        media, = self.store.claim(self.wall, 1, kinds=("send_media",))
-        spec = self.bridge._prepare_tg_job(media)
-        self.assertEqual(spec["params"]["message_thread_id"], 7)
-        self.assertEqual(spec["params"]["reply_parameters"], {"message_id": 901})
+        # 长文消息在 archive_qq_message 时已先入队 send_anchor + send_part，短图在 fetch 完成后入队 sendPhoto 锚
+        sent_by_method: dict[str, tuple[dict, int]] = {}
+        next_tg_id = 900
+        while True:
+            claimed = self.bridge._claim_tg_job((GROUP,), 100091)
+            if claimed is None:
+                break
+            job, spec = claimed
+            self.assertEqual(spec["params"]["message_thread_id"], 7)
+            if job["kind"] == "send_anchor" and spec["method"] == "sendPhoto":
+                self.assertTrue(spec["params"]["caption"].startswith("[历史] "))
+                self.assertIn("synthetic history", spec["params"]["caption"])
+                self.assertNotIn("[图片]", spec["params"]["caption"])
+            if job["kind"] == "send_media":
+                long_anchor_id = sent_by_method["long_anchor"][1]
+                self.assertEqual(spec["params"]["reply_parameters"], {"message_id": long_anchor_id})
+                sent_by_method["send_media"] = (spec, 0)
+            next_tg_id += 1
+            if job["kind"] == "send_anchor" and spec["method"] == "sendMessage":
+                sent_by_method["long_anchor"] = (spec, next_tg_id)
+            elif job["kind"] == "send_anchor" and spec["method"] == "sendPhoto":
+                sent_by_method["short_photo_anchor"] = (spec, next_tg_id)
+            self.assertTrue(self.bridge._start_tg_job(job))
+            self.assertTrue(self.bridge._finish_tg_job(job, spec, {"message_id": next_tg_id, "topic": 7}))
+        self.assertIn("short_photo_anchor", sent_by_method)
+        self.assertIn("long_anchor", sent_by_method)
+        self.assertIn("send_media", sent_by_method)
+        # 短文单图消息（qq_message_id=9）不应产生独立 send_media
+        short_msg_id = self.store.message_by_qq(GROUP, 9)["id"]
+        self.assertEqual(self.store.db.execute(
+            "SELECT count(*) FROM outbox WHERE message_id = ? AND kind = 'send_media'", (short_msg_id,)
+        ).fetchone()[0], 0)
 
     def gap(self, *, lower=5, upper=10, reason="onebot_disconnect"):
         return self.store.db.execute("INSERT INTO qq_receive_gaps(started_at,resumed_at,reason) VALUES (?,?,?)",

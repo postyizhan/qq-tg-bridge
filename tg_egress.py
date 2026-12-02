@@ -29,7 +29,10 @@ SENDER_ERRORS = LOCAL_ERRORS | CHAT_PAUSES | {
 RETRY_ACTIONS = {"retry", "unknown", "throttle"}
 MIRROR_WORK = f"""(kind IN {SEND_KINDS} OR
     (kind = 'fetch_qq_image' AND CASE WHEN json_valid(payload_json)
-        THEN json_type(payload_json, '$.send_after') = 'integer' END))"""
+        THEN json_type(payload_json, '$.send_after') = 'integer'
+          OR json_type(payload_json, '$.defer_anchor') = 'true' END) OR
+    (kind = 'expand_qq_forward' AND CASE WHEN json_valid(payload_json)
+        THEN json_type(payload_json, '$.defer_anchor') = 'true' END))"""
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS tg_egress_account (
@@ -103,6 +106,12 @@ WITH usage AS (
            CASE WHEN json_valid(job.payload_json)
              THEN json_type(job.payload_json, '$.simulation_only') IS 'true' ELSE 0 END AS simulated,
            CASE WHEN job.kind = 'send_media' AND json_valid(job.payload_json) THEN
+             max(1, min(10, coalesce(json_array_length(job.payload_json, '$.media_ids'), 0)))
+             WHEN job.kind = 'send_anchor' AND json_valid(job.payload_json)
+               AND NOT EXISTS (
+                   SELECT 1 FROM tg_egress_events AS ev
+                   WHERE ev.outbox_id = job.id AND ev.action = 'fallback'
+               ) THEN
              max(1, min(10, coalesce(json_array_length(job.payload_json, '$.media_ids'), 0)))
              ELSE 1 END AS item_count,
            route.group_id IN (SELECT value FROM json_each(:groups)) AS own_group
@@ -274,9 +283,19 @@ class TelegramEgress:
         first = payload | media_selection(ids[:units])
         job["payload_json"] = json.dumps(first)
         self.store.set_outbox_payload(job["id"], first)
+        if job["kind"] == "send_anchor":
+            # 相册锚拆分：首片保留 caption，溢出片转为无 caption 的 send_media 并回复首片锚
+            overflow_base = {
+                k: v for k, v in payload.items()
+                if k not in ("caption", "parse_mode", "fallback_text", "fallback_parse_mode", "_text_projected")
+            }
+            overflow_depends = job["id"]
+        else:
+            overflow_base = payload
+            overflow_depends = job["depends_on"]
         for index in range(units, len(ids), units):
-            self.store.enqueue("send_media", payload | media_selection(ids[index:index + units]),
-                               priority=job["priority"], message_id=job["message_id"], depends_on=job["depends_on"])
+            self.store.enqueue("send_media", overflow_base | media_selection(ids[index:index + units]),
+                               priority=job["priority"], message_id=job["message_id"], depends_on=overflow_depends)
 
     def prune(self, now):
         self.db.execute("DELETE FROM tg_egress_spend WHERE started_at <= ?", (now - 60_000,))
@@ -336,6 +355,17 @@ class TelegramEgress:
             SELECT 1 FROM tg_egress_events WHERE outbox_id = ? AND action = ? LIMIT 1
         """, (job_id, action)).fetchone() is not None
 
+    def action_count(self, job_id, action):
+        return self.db.execute("""
+            SELECT count(*) FROM tg_egress_events WHERE outbox_id = ? AND action = ?
+        """, (job_id, action)).fetchone()[0]
+
+    def last_action_reason(self, job_id, action):
+        row = self.db.execute("""
+            SELECT reason FROM tg_egress_events WHERE outbox_id = ? AND action = ? ORDER BY id DESC LIMIT 1
+        """, (job_id, action)).fetchone()
+        return row["reason"] if row is not None else None
+
     def _close(self, lease, state, reason, due=0):
         if not self.store._finish(lease["outbox_id"], state, reason, lease["owner"], due):
             raise sqlite3.IntegrityError("Telegram lease did not update outbox state")
@@ -384,6 +414,7 @@ class TelegramEgress:
         status = status_code(error)
         state, due = "pending", 0
         action = "failed"
+        fallback_count = self.action_count(job, "fallback")
         if error == "telegram_http_401" or error in CHAT_PAUSES:
             action = "pause"
         elif status == 429:
@@ -392,7 +423,13 @@ class TelegramEgress:
             action = "unknown"
         elif error in RETRY_ERRORS:
             action = "retry"
-        elif method == "sendPhoto" and status in (400, 413):
+        elif (
+            (lease["kind"] == "send_anchor" and fallback_count < 2 and (
+                (method in ("sendPhoto", "sendMediaGroup", "sendVideo", "sendDocument") and status in (400, 413))
+                or error in LOCAL_ERRORS
+            ))
+            or (fallback_count == 0 and method == "sendPhoto" and status in (400, 413))
+        ):
             action = "fallback"
         if action in RETRY_ACTIONS:
             due = min(MAX_INT, now + (delay if delay is not None else retry_delay(attempts)))
@@ -416,7 +453,16 @@ class TelegramEgress:
                 ON CONFLICT(bot_id, chat_id) DO UPDATE SET cooldown_until = max(cooldown_until, excluded.cooldown_until)
             """, (bot, due))
         self._close(lease, state, error, due if state == "pending" else 0)
-        if state == "dead" and lease["kind"] == "send_media":
+        text_fallback = (
+            action == "fallback"
+            and lease["kind"] == "send_anchor"
+            and (
+                error in LOCAL_ERRORS
+                or method in ("sendMediaGroup", "sendVideo", "sendDocument")
+                or fallback_count >= 1
+            )
+        )
+        if (state == "dead" and lease["kind"] in ("send_media", "send_anchor")) or text_fallback:
             if error == "legacy_original_missing":
                 self.store.set_outbox_payload(job, {})
                 self.store.add_image_status(lease["message_id"], f"TG 图片未发送 {error}")

@@ -650,8 +650,13 @@ class ArchiveBackupTest(unittest.TestCase):
                              ("blocked", "mirror_destination_changed"))
             self.assertEqual(store.db.execute("SELECT state, reason FROM qq_forwards").fetchone()[:],
                              ("disabled", "forward_disabled"))
-            self.assertEqual(store.db.execute("SELECT state, last_error FROM outbox WHERE id = 1").fetchone()[:],
-                             ("dead", "mirror_disabled"))
+            self.assertEqual(store.db.execute(
+                "SELECT state, last_error FROM outbox WHERE kind = 'expand_qq_forward'"
+            ).fetchone()[:], ("dead", "forward_disabled"))
+            self.assertEqual(store.db.execute("""
+                SELECT o.state, o.last_error FROM outbox AS o JOIN routes AS r ON r.id = o.route_id
+                WHERE o.kind = 'send_anchor' AND r.group_id = ?
+            """, (second.qq_group_id,)).fetchone()[:], ("dead", "mirror_disabled"))
             self.assertEqual([row[0] for row in store.db.execute(
                 "SELECT annotation_reason FROM qq_recalls ORDER BY qq_message_id")],
                 ["target_changed", "original_unavailable"])

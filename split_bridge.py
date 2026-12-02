@@ -17,6 +17,7 @@ import aiohttp
 import backfill
 import delivery_ipc
 import egress_ops
+import forward_card
 import qq_content
 import qq_media
 import reverse
@@ -33,10 +34,13 @@ LOG = logging.getLogger("split_bridge")
 async def receive(cfg: Config) -> None:
     with closing(Storage.open(cfg.storage["root"])) as store:
         bridge = Bridge(cfg, store)
+        bridge.recover_orphaned_anchors()
         async with (aiohttp.ClientSession() as session,
                     qq_media.image_session(cfg.media["trusted_origins"],
-                                           timeout_seconds=cfg.media["download_timeout_seconds"]) as media_session):
+                                           timeout_seconds=cfg.media["download_timeout_seconds"]) as media_session,
+                    forward_card.avatar_session() as avatar_session):
             bridge.media_session = media_session
+            bridge.avatar_session = avatar_session
             onebot = OneBot(cfg, session)
             bridge.onebot = onebot
             health = ReceiveHealth(store)

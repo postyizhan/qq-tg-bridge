@@ -9,14 +9,20 @@ import sqlite3
 import tempfile
 import unittest
 from hashlib import sha256
+from html import unescape as html_unescape
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from urllib.parse import quote, unquote
 
+import forward_card
 from archive_relations import FORWARD_EXPAND
 from archive_reader import Archive, PREVIEW_LIMIT, QueryError, media_metadata
-from bridge import Bridge, Config, Route, _NODE_TRUNCATE_SUFFIX, _archive_parts, _build_forward_summary, _forward_partial_notice
+from bridge import (
+    Bridge, Config, Route, TelegramError,
+    _NODE_TRUNCATE_SUFFIX, _archive_parts,
+    _format_forward_html, _forward_partial_notice, _html_plain_utf16_len,
+)
 from qq_content import ForwardExpansion, MAX_NODE_TEXT, _without_cq, forward_token, saved_media_redactor
 from qq_media import NAME_LIMIT
 from reverse import ReverseDelivery
@@ -73,6 +79,15 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.bridge.onebot, self.bridge.tg = self.onebot, self.tg
 
     async def receipt(self, method, **params):
+        if method == "sendMediaGroup":
+            items = []
+            for _ in params["media"]:
+                self.sequence += 1
+                item = {"chat": {"id": params["chat_id"]}, "message_id": self.sequence}
+                if "message_thread_id" in params:
+                    item["message_thread_id"] = params["message_thread_id"]
+                items.append(item)
+            return items
         self.sequence += 1
         result = {"chat": {"id": params["chat_id"]}, "message_id": self.sequence}
         if "message_thread_id" in params:
@@ -316,8 +331,10 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.bridge._send_next(GROUP))
         self.assertTrue(await self.bridge._send_next(GROUP))
         self.assertEqual(self.latest_send()["reply_parameters"], {"message_id": 1001})
+        self.assertEqual(self.latest_send()["parse_mode"], "HTML")
         self.assertNotIn("untrusted-inner-sender", self.latest_send()["text"])
-        self.assertIn("（说明：检测到循环引用，cycle）", self.latest_send()["text"])
+        self.assertIn("（说明：检测到循环引用）", self.latest_send()["text"])
+        self.assertNotIn("cycle", self.latest_send()["text"])
         self.assertNotIn("仅部分展开", self.latest_send()["text"])
         self.assertFalse(await self.bridge._send_next(GROUP))
 
@@ -409,7 +426,7 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(url.casefold(), hit["snippet"])
         for caption in (f"Read {url}", f"Forwarded {url}"):
             self.assertTrue(await self.bridge._send_next(GROUP))
-            self.assertIn(caption, self.latest_send()["text"])
+            self.assertIn(caption, html_unescape(self.latest_send()["text"]))
 
     async def test_rich_text_keeps_bare_link_escapes_and_rejects_locator_excerpts(self):
         candidate = "draft_notes.docs.example.invalid"
@@ -975,19 +992,26 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         forward, = detail["forwards"]
         self.assertEqual((forward["state"], forward["verified_by"]), ("expanded", "request"))
         self.assertEqual([n["sender_label"] for n in forward["nodes"]], ["Lucas Lue", "GroupCard", "InnerSender"])
+        self.assertEqual([n["sender_id"] for n in forward["nodes"]], ["1094950020", "2002", "2003"])
         self.assertEqual(forward["nodes"][0]["media_ids"], [detail["media"][0]["media_id"]])
         self.assertEqual(detail["media"][0]["state"], "stored")
         self.assertNotIn("llbot-secret", "\n".join(self.store.db.iterdump()))
 
-        # 发送锚点、摘要和图片
+        # 含媒体合并转发：首条为 660px 卡片 sendPhoto（HTML caption），第二条为节点图片回复卡片锚
         self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        card_call = self.tg.call.await_args
+        self.assertEqual(card_call.args, ("sendPhoto",))
+        self.assertEqual(card_call.kwargs["parse_mode"], "HTML")
+        caption = card_call.kwargs["caption"]
+        self.assertIn("Lucas Lue: see picture [图片]", caption)
+        self.assertIn("  InnerSender: nested reply body", caption)
+        self.assertNotIn("合并转发", caption)
+        self.assertNotIn("↳", caption)
         self.assertTrue(await self.bridge._send_next(GROUP + 1))
-        summary = self.latest_send()["text"]
-        self.assertIn("Lucas Lue: see picture [图片]", summary)
-        self.assertIn("GroupCard: [合并转发]", summary)
-        self.assertIn("  InnerSender: nested reply body", summary)
-        self.assertTrue(await self.bridge._send_next(GROUP + 1))
-        self.assertEqual(self.tg.call.await_args.args, ("sendPhoto",))
+        media_call = self.tg.call.await_args
+        self.assertEqual(media_call.args, ("sendPhoto",))
+        self.assertEqual(media_call.kwargs["reply_parameters"], {"message_id": 1001})
+        self.assertFalse(await self.bridge._send_next(GROUP + 1))
 
         # 响应自带匹配 group_id 时记录 verified_by='response'
         self.onebot.call.side_effect = [forward_page(node(segment("text", text="with group")), group=GROUP + 1)]
@@ -1022,16 +1046,22 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(node0["body"].endswith("…(已截断)"))
         self.assertEqual(node0["sender_label"], "Alice [链接]")
         self.assertTrue(await self.bridge._send_next(GROUP + 1))
-        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        self.assertFalse(await self.bridge._send_next(GROUP + 1))
         summary_text = self.latest_send()["text"]
+        self.assertEqual(self.latest_send()["parse_mode"], "HTML")
+        self.assertIn("<blockquote expandable>", summary_text)
         self.assertIn("Alice [链接]:", summary_text)
         self.assertIn("…(已截断)", summary_text)
+        self.assertNotIn("合并转发", summary_text)
         for leak in ("evil.invalid", "leak-token"):
             self.assertNotIn(leak, summary_text)
             self.assertNotIn(leak, json.dumps(detail))
             self.assertNotIn(leak, "\n".join(self.store.db.iterdump()))
 
-        # 2) 摘要超出 1600 字符按节点拼装，末尾提示未显示条数和归档短 ID
+        # 2) 多节点纯文字转发：在 HTML 折叠块预算内按节点拼装，末尾带配置的 id_prefix 归档短号
+        self.config.max_text = 800
+        self.config.id_prefix = "＃"
+        self.open()
         many_nodes = [
             {"content": [segment("text", text=f"N{i:02d}-" + "x" * 280)],
              "sender": {"nickname": f"User{i}"}, "message_format": "array", "message_type": "group"}
@@ -1042,17 +1072,17 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.bridge._forward_next())
         msg131 = self.get(131, group=GROUP + 1)
         self.assertTrue(await self.bridge._send_next(GROUP + 1))
-        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        self.assertFalse(await self.bridge._send_next(GROUP + 1))
         overflow_summary = self.latest_send()["text"]
-        self.assertLessEqual(len(overflow_summary), min(1600, self.config.max_text))
-        self.assertIn(f"条节点未显示，完整内容见归档 #{msg131['archive_id'][:8]}", overflow_summary)
-        self.assertIn("… 还有 ", overflow_summary)
-        omitted_match = re.search(r"… 还有 (\d+) 条节点未显示", overflow_summary)
+        self.assertLessEqual(_html_plain_utf16_len(overflow_summary), 800)
+        self.assertIn(f"完整内容：归档 ＃{msg131['archive_id'][:8]}", overflow_summary)
+        omitted_match = re.search(r"…（其余 (\d+) 条见归档）", overflow_summary)
         self.assertIsNotNone(omitted_match)
         shown_count = sum(1 for i in range(10) if f"User{i}: N{i:02d}-" in overflow_summary)
         self.assertEqual(shown_count + int(omitted_match[1]), 10)
 
-        # 3) content.reason（node_limit）与 media_limit 均附加部分展开说明
+        # 3) content.reason（node_limit）与 media_limit 均附加中文部分展开说明且不露内部英文码
+        self.config.max_text = 3500
         self.config.archive["forward_max_nodes"] = 2
         self.open()
         self.onebot.call.side_effect = [
@@ -1062,13 +1092,13 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         await self.message(132, segment("forward", id="hit_node_limit"))
         self.assertTrue(await self.bridge._forward_next())
         self.assertTrue(await self.bridge._send_next(GROUP))
-        self.assertTrue(await self.bridge._send_next(GROUP))
+        self.assertFalse(await self.bridge._send_next(GROUP))
         partial_summary = self.latest_send()["text"]
-        self.assertIn("node_limit", partial_summary)
+        self.assertNotIn("node_limit", partial_summary)
         self.assertIn("仅部分展开", partial_summary)
         self.assertIn("已展开 2/至少 5 条", partial_summary)
 
-        # media_limit 触发部分展开提示
+        # media_limit 触发部分展开提示（含媒体转发走卡片 sendPhoto，caption 不含 media_limit）
         self.config.archive["forward_max_nodes"] = 32
         self.open()
         too_many_images = [segment("image", url=f"https://multimedia.nt.qq.com.cn/p?id={i}") for i in range(35)]
@@ -1078,10 +1108,11 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         await self.message(133, segment("forward", id="hit_media_limit"))
         self.assertTrue(await self.bridge._forward_next())
         self.assertTrue(await self.bridge._send_next(GROUP))
-        self.assertTrue(await self.bridge._send_next(GROUP))
-        media_summary = self.latest_send()["text"]
-        self.assertIn("media_limit", media_summary)
-        self.assertIn("仅部分展开", media_summary)
+        self.assertEqual(self.tg.call.await_args.args, ("sendPhoto",))
+        media_caption = self.tg.call.await_args.kwargs["caption"]
+        self.assertNotIn("media_limit", media_caption)
+        self.assertIn("仅部分展开", media_caption)
+        self.assertIn("媒体数量达上限", media_caption)
 
     async def test_legacy_archive_without_new_forward_columns_is_readable_and_migrates(self):
         legacy_tmp = tempfile.TemporaryDirectory()
@@ -1138,6 +1169,7 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         legacy_fwd, = answer["message"]["forwards"]
         self.assertIsNone(legacy_fwd["verified_by"])
         self.assertIsNone(legacy_fwd["nodes"][0]["sender_label"])
+        self.assertIsNone(legacy_fwd["nodes"][0]["sender_id"])
         self.assertEqual(legacy_fwd["nodes"][0]["body"], "legacy node body")
 
         # 重新打开触发幂等迁移，数据不丢失且再次打开仍幂等
@@ -1148,6 +1180,12 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
                 node_cols = {r[0] for r in migrated.db.execute("SELECT name FROM pragma_table_info('qq_forward_nodes')")}
                 self.assertIn("verified_by", fwd_cols)
                 self.assertIn("sender_label", node_cols)
+                self.assertIn("sender_id", node_cols)
+                self.assertEqual(migrated.db.execute("PRAGMA user_version").fetchone()[0], 3)
+                idx = migrated.db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='qq_forward_nodes_sender'"
+                ).fetchone()
+                self.assertIsNotNone(idx)
                 # 幂等 ALTER 补上的 verified_by 列也应带 CHECK 约束
                 with self.assertRaises(sqlite3.IntegrityError):
                     migrated.db.execute("UPDATE qq_forwards SET verified_by = 'invalid'")
@@ -1160,6 +1198,7 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["message"]["forwards"][0]["nodes"][0]["body"], "legacy node body")
         self.assertIsNone(after["message"]["forwards"][0]["verified_by"])
         self.assertIsNone(after["message"]["forwards"][0]["nodes"][0]["sender_label"])
+        self.assertIsNone(after["message"]["forwards"][0]["nodes"][0]["sender_id"])
 
     async def test_cq_forward_reference_uses_same_token_rules_and_keeps_tail(self):
         slash_b64 = "/9j/4AAQSkZJRgABAQ=="
@@ -1223,52 +1262,74 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_forward_summary_budget_preserves_footer_and_counts(self):
         archive_key = "abcdef1234567890"
+        sample_msg = {
+            "archive_key": archive_key,
+            "group_id": GROUP,
+            "sender_label": "测试用户",
+            "source_at": self.now,
+            "time_origin": "qq",
+            "is_backfill": 0,
+        }
         unsupported_notice = _forward_partial_notice("unsupported_reference", ForwardExpansion(reason="unsupported_reference"))
+        self.assertEqual(unsupported_notice, "（仅部分展开：包含不支持的子转发引用）")
+        self.assertNotIn("unsupported_reference", unsupported_notice)
 
-        # 1) 小 max_text=84 与 partial_notice 共存：尾部必须完整且不超 84，0 显示 + 2 省略 == 2
-        lines_two = ["N0: " + "A" * 80, "N1: " + "B" * 80]
-        small84 = _build_forward_summary(lines_two, archive_key, 84, partial_notice=unsupported_notice)
-        self.assertLessEqual(len(small84), 84)
-        self.assertTrue(small84.endswith(unsupported_notice))
-        self.assertIn(f"… 还有 2 条节点未显示，已展开内容见归档 #{archive_key[:8]}", small84)
-        self.assertNotIn(_NODE_TRUNCATE_SUFFIX, small84)
-        self.assertNotIn("完整内容见归档", small84)
+        # 1) 小 max_utf16 与 partial_note 共存：预算严格 <= limit，尾部必须完整且计数准确
+        nodes_two = [
+            forward_card.CardNode(sender_label="N0", sender_id=None, body="A" * 80),
+            forward_card.CardNode(sender_label="N1", sender_id=None, body="B" * 80),
+        ]
+        small_quote = _format_forward_html(
+            sample_msg, nodes_two, show_sender=True, group_label="群",
+            partial_note=unsupported_notice, max_utf16=160, id_prefix="＃",
+        )
+        self.assertLessEqual(_html_plain_utf16_len(small_quote), 160)
+        self.assertIn(unsupported_notice, small_quote)
+        self.assertIn(f"已展开内容：归档 ＃{archive_key[:8]}", small_quote)
+        self.assertNotIn("完整内容：归档", small_quote)
 
-        # 极小 max_text=40：算法兜底，仍保证尾部提示完整且省略计数正确
-        tiny40 = _build_forward_summary(lines_two, archive_key, 40, partial_notice=unsupported_notice)
-        self.assertTrue(tiny40.endswith(unsupported_notice))
-        self.assertIn(f"… 还有 2 条节点未显示，已展开内容见归档 #{archive_key[:8]}", tiny40)
-        self.assertEqual(sum(1 for tag in ("N0:", "N1:") if tag in tiny40) + 2, 2)
+        # 极小 max_utf16=70（quote_budget < 40）：不拼折叠块，严格 <= 70，保留归档短 ID
+        tiny70 = _format_forward_html(
+            sample_msg, nodes_two, show_sender=True, group_label="群",
+            partial_note=unsupported_notice, max_utf16=70, id_prefix="＃",
+        )
+        self.assertLessEqual(_html_plain_utf16_len(tiny70), 70)
+        self.assertNotIn("<blockquote", tiny70)
+        self.assertIn(f"＃{archive_key[:8]}", tiny70)
 
-        # 2) 首行超预算：单行且无省略项时不白扣 64 字符，剩余空间回填给正文
-        single_long = _build_forward_summary(["S0: " + "Z" * 200], archive_key, 120)
-        self.assertEqual(len(single_long), 120)
-        self.assertTrue(single_long.endswith(_NODE_TRUNCATE_SUFFIX))
-        self.assertNotIn("条节点未显示", single_long)
+        # 2) 单条长节点超 quote_budget：截断首行并带省略号，不出现「其余 N 条」
+        single_long = _format_forward_html(
+            sample_msg, [forward_card.CardNode(sender_label="S0", sender_id=None, body="Z" * 200)],
+            show_sender=True, group_label="群", max_utf16=140, id_prefix="＃",
+        )
+        self.assertLessEqual(_html_plain_utf16_len(single_long), 140)
+        self.assertIn("<blockquote expandable>", single_long)
+        self.assertIn("S0: ", single_long)
+        self.assertIn("…</blockquote>", single_long)
+        self.assertNotIn("其余", single_long)
 
-        # 首行超预算但可用预算 > 截断后缀长度（多行）：截断首行并计入显示，1 + 2 == 3
-        first_over = _build_forward_summary(["M0: " + "X" * 120, "M1: short", "M2: short"], archive_key, 100)
-        self.assertLessEqual(len(first_over), 100)
+        # 首行超预算但有多行：截断首行并计入显示，1 + 2 == 3
+        first_over = _format_forward_html(
+            sample_msg,
+            [
+                forward_card.CardNode(sender_label="M0", sender_id=None, body="X" * 120),
+                forward_card.CardNode(sender_label="M1", sender_id=None, body="short"),
+                forward_card.CardNode(sender_label="M2", sender_id=None, body="short"),
+            ],
+            show_sender=True, group_label="群", max_utf16=140, id_prefix="＃",
+        )
+        self.assertLessEqual(_html_plain_utf16_len(first_over), 140)
         self.assertIn("M0: ", first_over)
-        self.assertIn(_NODE_TRUNCATE_SUFFIX, first_over)
-        omitted = re.search(r"… 还有 (\d+) 条节点未显示，完整内容见归档 #abcdef12", first_over)
+        omitted = re.search(r"…（其余 (\d+) 条见归档）", first_over)
         self.assertIsNotNone(omitted)
         shown = sum(1 for tag in ("M0:", "M1:", "M2:") if tag in first_over)
         self.assertEqual((shown, int(omitted[1])), (1, 2))
         self.assertEqual(shown + int(omitted[1]), 3)
 
-        # 首行超预算且可用预算 == 截断后缀长度：不显示首行，0 + 2 == 2
-        header_len = len("[合并转发]")
-        overflow1 = f"… 还有 1 条节点未显示，完整内容见归档 #{archive_key[:8]}"
-        exact_suffix_limit = header_len + 1 + len(_NODE_TRUNCATE_SUFFIX) + 1 + len(overflow1)
-        no_trunc = _build_forward_summary(["K0: " + "Y" * 80, "K1: short"], archive_key, exact_suffix_limit)
-        self.assertLessEqual(len(no_trunc), exact_suffix_limit)
-        self.assertNotIn("K0:", no_trunc)
-        self.assertNotIn(_NODE_TRUNCATE_SUFFIX, no_trunc)
-        self.assertIn(f"… 还有 2 条节点未显示，完整内容见归档 #{archive_key[:8]}", no_trunc)
-
-        # 3) 省略提示与 node_limit 部分展开说明共存（端到端）：文案一致、计数准确、使用「至少」
+        # 3) 省略提示与 node_limit 部分展开说明共存（端到端）：折叠块预算、计数准确、全角前缀且无内部码
         self.config.archive["forward_max_nodes"] = 8
+        self.config.max_text = 1000
+        self.config.id_prefix = "＃"
         self.open()
         self.onebot.call.side_effect = [
             {"status": "ok", "retcode": 0, "data": {"messages": [
@@ -1281,19 +1342,21 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.bridge._forward_next())
         msg161 = self.get(161)
         self.assertTrue(await self.bridge._send_next(GROUP))
-        self.assertTrue(await self.bridge._send_next(GROUP))
+        self.assertFalse(await self.bridge._send_next(GROUP))
         combo_summary = self.latest_send()["text"]
-        self.assertLessEqual(len(combo_summary), min(1600, self.config.max_text))
-        self.assertNotIn("完整内容见归档", combo_summary)
-        self.assertIn(f"条节点未显示，已展开内容见归档 #{msg161['archive_id'][:8]}", combo_summary)
-        self.assertIn("（仅部分展开：节点数达上限，已展开 8/至少 15 条，node_limit）", combo_summary)
-        combo_omitted = re.search(r"… 还有 (\d+) 条节点未显示", combo_summary)
+        self.assertLessEqual(_html_plain_utf16_len(combo_summary), 1000)
+        self.assertNotIn("完整内容：归档", combo_summary)
+        self.assertIn(f"已展开内容：归档 ＃{msg161['archive_id'][:8]}", combo_summary)
+        self.assertIn("（仅部分展开：节点数达上限，已展开 8/至少 15 条）", combo_summary)
+        self.assertNotIn("node_limit", combo_summary)
+        combo_omitted = re.search(r"…（其余 (\d+) 条见归档）", combo_summary)
         self.assertIsNotNone(combo_omitted)
         combo_shown = sum(1 for i in range(8) if f"P{i:02d}-" in combo_summary)
         self.assertEqual(combo_shown + int(combo_omitted[1]), 8)
 
-        # 4) 良性原因 repeated_reference 与 cycle 使用中性「说明：」前缀，不误标「仅部分展开」
+        # 4) 良性原因 repeated_reference 与 cycle 使用中性「说明：」前缀，不误标「仅部分展开」也不露英文码
         self.config.archive["forward_max_nodes"] = 32
+        self.config.max_text = 3500
         self.open()
         self.onebot.call.side_effect = [
             forward_page(
@@ -1305,19 +1368,26 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         await self.message(162, segment("forward", id="repeated_root"))
         self.assertTrue(await self.bridge._forward_next())
         self.assertTrue(await self.bridge._send_next(GROUP))
-        self.assertTrue(await self.bridge._send_next(GROUP))
+        self.assertFalse(await self.bridge._send_next(GROUP))
         repeated_summary = self.latest_send()["text"]
-        self.assertIn("（说明：跳过重复引用，repeated_reference）", repeated_summary)
+        self.assertIn("（说明：跳过重复引用）", repeated_summary)
+        self.assertNotIn("repeated_reference", repeated_summary)
         self.assertNotIn("仅部分展开", repeated_summary)
 
         cycle_notice = _forward_partial_notice("cycle", ForwardExpansion(reason="cycle"))
-        self.assertEqual(cycle_notice, "（说明：检测到循环引用，cycle）")
-        rep_overflow = _build_forward_summary(["R0: " + "q" * 80, "R1: " + "r" * 80], archive_key, 120,
-                                              partial_notice=cycle_notice)
-        self.assertLessEqual(len(rep_overflow), 120)
-        self.assertIn(f"已展开内容见归档 #{archive_key[:8]}", rep_overflow)
-        self.assertTrue(rep_overflow.endswith(cycle_notice))
-        rep_omitted = re.search(r"… 还有 (\d+) 条节点未显示", rep_overflow)
+        self.assertEqual(cycle_notice, "（说明：检测到循环引用）")
+        rep_overflow = _format_forward_html(
+            sample_msg,
+            [
+                forward_card.CardNode(sender_label="R0", sender_id=None, body="q" * 80),
+                forward_card.CardNode(sender_label="R1", sender_id=None, body="r" * 80),
+            ],
+            show_sender=True, group_label="群", partial_note=cycle_notice, max_utf16=170, id_prefix="＃",
+        )
+        self.assertLessEqual(_html_plain_utf16_len(rep_overflow), 170)
+        self.assertIn(f"已展开内容：归档 ＃{archive_key[:8]}", rep_overflow)
+        self.assertIn(cycle_notice, rep_overflow)
+        rep_omitted = re.search(r"…（其余 (\d+) 条见归档）", rep_overflow)
         self.assertIsNotNone(rep_omitted)
         self.assertEqual(sum(1 for tag in ("R0:", "R1:") if tag in rep_overflow) + int(rep_omitted[1]), 2)
 
@@ -1524,7 +1594,7 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.onebot.call.side_effect = [result, result]
         self.store.db.execute("""
             CREATE TEMP TRIGGER reject_summary BEFORE INSERT ON outbox
-            WHEN new.kind = 'send_part' AND json_extract(new.payload_json, '$.forward_summary')
+            WHEN new.kind = 'send_anchor' AND json_extract(new.payload_json, '$.forward_id') IS NOT NULL
             BEGIN SELECT RAISE(ABORT, 'synthetic summary failure'); END
         """)
         with self.assertRaises(sqlite3.IntegrityError):
@@ -1536,18 +1606,18 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.store.requeue_inflight(kinds=(FORWARD_EXPAND,))
         self.assertTrue(await self.bridge._forward_next())
         self.assertEqual(len(self.query("search", query="atomic needle")["results"]), 1)
-        self.assertEqual(self.store.db.execute("SELECT count(*) FROM outbox WHERE kind = 'send_part'").fetchone()[0], 1)
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM outbox WHERE kind = 'send_anchor'").fetchone()[0], 1)
 
     async def test_forward_mirror_rechecks_current_approved_target(self):
         await self.message(89, segment("forward", id="original_route"))
-        await self.bridge._send_next(GROUP)
+        self.assertFalse(await self.bridge._send_next(GROUP))
         self.onebot.call.side_effect = [forward_page(node(segment("text", text="forward retained locally")))]
         await self.bridge._forward_next()
         self.config = Config(dry_run=False, tg_token=f"{BOT}:synthetic", tg_bot_id=BOT,
                              routes=[Route(GROUP, CHAT, "qq_to_tg", tg_topic_live=TOPIC + 5)])
         self.open()
         self.assertTrue(await self.bridge._send_next(GROUP))
-        self.assertEqual(self.tg.call.await_count, 1)
+        self.assertEqual(self.tg.call.await_count, 0)
         self.assertEqual(self.get(89)["forwards"][0]["nodes"][0]["body"], "forward retained locally")
 
     async def test_forward_originals_use_guarded_pipeline_without_a_saved_locator(self):
@@ -1567,8 +1637,9 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.get(90)["media"][0]["state"], "stored")
         self.assertNotIn("forward-secret", "\n".join(self.store.db.iterdump()))
         self.assertEqual(len(media_session.calls), 1)
-        for _ in range(3):
+        for _ in range(2):
             self.assertTrue(await self.bridge._send_next(GROUP))
+        self.assertFalse(await self.bridge._send_next(GROUP))
         image_call = self.tg.call.await_args
         self.assertEqual(image_call.args, ("sendPhoto",))
         self.assertEqual((image_call.kwargs["message_thread_id"], image_call.kwargs["reply_parameters"]),
@@ -1620,6 +1691,354 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
             "preview": "synthetic message", "qq_message_id": "101",
         })
         self.assertEqual(self.get(202)["reply"]["resolution"], "text")
+
+    async def test_pure_text_forward_uses_expandable_blockquote_with_id_prefix_and_no_card(self):
+        self.config.id_prefix = "＃"
+        self.open()
+        self.onebot.call.side_effect = [
+            forward_page(
+                node(segment("text", text="第一条 <安全> & 测试"),
+                     sender={"nickname": "甲同学", "user_id": 5001}),
+                node(segment("text", text="第二条内容"),
+                     sender={"nickname": "乙同学", "user_id": 5002}),
+                group=GROUP + 1,
+            ),
+        ]
+        with patch.object(forward_card, "render_card_png", side_effect=AssertionError("must not render card")) as spy:
+            await self.message(210, segment("forward", id="pure_text_fwd"), group=GROUP + 1, group_name="测试大群")
+            self.assertTrue(await self.bridge._forward_next())
+            spy.assert_not_called()
+        self.assertFalse((self.root / "cards").exists())
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        self.assertFalse(await self.bridge._send_next(GROUP + 1))
+        sent_msg = self.latest_send()
+        self.assertEqual(sent_msg["parse_mode"], "HTML")
+        text = sent_msg["text"]
+        short_id = self.get(210, group=GROUP + 1)["archive_id"][:8]
+        self.assertIn("<b>＃测试用户</b> · 测试大群 · ", text)
+        self.assertIn("<blockquote expandable>", text)
+        self.assertIn("第一条 &lt;安全&gt; &amp; 测试", text)
+        self.assertIn(f"完整内容：归档 ＃{short_id}", text)
+        self.assertNotIn(f"#{short_id}", text)
+        self.assertNotIn("合并转发", text)
+        self.assertNotIn("↳", text)
+
+    async def test_media_forward_sends_card_photo_and_degrades_on_missing_card_or_400(self):
+        from test_qq_media import PNG, QQStub, Response
+
+        locator = "https://multimedia.nt.qq.com.cn/download?signature=card-media-secret"
+        self.config.id_prefix = "＃"
+        self.config.archive["forward_max_depth"] = 1
+        self.open()
+        self.bridge.media_session = QQStub(Response(PNG), Response(PNG), Response(PNG))
+        self.bridge.avatar_session = QQStub(Response(PNG))
+
+        # 1) 正常含媒体转发（含 1 条未展开内嵌转发）：卡片 sendPhoto + 节点图片回复卡片锚
+        self.onebot.call.side_effect = [
+            forward_page(
+                node(segment("text", text="图在这里"), segment("image", url=locator),
+                     sender={"nickname": "发图人", "user_id": 6001}),
+                node(segment("forward", id="too_deep_child"),
+                     sender={"nickname": "嵌套人", "user_id": 6002}),
+                group=GROUP + 1,
+            ),
+        ]
+        await self.message(220, segment("forward", id="media_card_ok"), group=GROUP + 1, group_name="测试群")
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._fetch_next())
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        card_call = self.tg.call.await_args
+        self.assertEqual(card_call.args, ("sendPhoto",))
+        self.assertEqual(card_call.kwargs["parse_mode"], "HTML")
+        caption = card_call.kwargs["caption"]
+        short_id = self.get(220, group=GROUP + 1)["archive_id"][:8]
+        self.assertIn("<b>＃测试用户</b> · 测试群 · ", caption)
+        self.assertIn("<blockquote expandable>", caption)
+        self.assertIn("（内嵌 1 条未展开）", caption)
+        self.assertIn(f"已展开内容：归档 ＃{short_id}", caption)
+        self.assertNotIn("合并转发", caption)
+        self.assertNotIn("depth_limit", caption)
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        node_photo = self.tg.call.await_args
+        self.assertEqual(node_photo.args, ("sendPhoto",))
+        self.assertEqual(node_photo.kwargs["reply_parameters"], {"message_id": 1001})
+
+        # 2) 删除磁盘卡片文件（模拟备份恢复后 cards/ 缺失）：单次 fallback 降级为折叠块 HTML 文本，0 dead
+        self.onebot.call.side_effect = [
+            forward_page(node(segment("image", url=locator), sender={"nickname": "缺卡人", "user_id": 6003}),
+                         group=GROUP + 1),
+        ]
+        await self.message(221, segment("forward", id="media_card_missing"), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._fetch_next())
+        for card_file in (self.root / "cards").glob("*.png"):
+            card_file.unlink()
+        with self.assertLogs("bridge", "WARNING"):
+            while await self.bridge._send_next(GROUP + 1):
+                pass
+        # 倒数第二条是降级文本锚，最后一条是节点图片回复该文本锚
+        fallback_call = self.tg.call.await_args_list[-2]
+        media_reply = self.tg.call.await_args_list[-1]
+        self.assertEqual(fallback_call.args, ("sendMessage",))
+        self.assertEqual(fallback_call.kwargs["parse_mode"], "HTML")
+        self.assertIn("<blockquote expandable>", fallback_call.kwargs["text"])
+        self.assertEqual(media_reply.args, ("sendPhoto",))
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM outbox WHERE state='dead'").fetchone()[0], 0)
+
+        # 3) 卡片 sendPhoto 返回 400：单次 fallback 降级为折叠块 HTML 文本，0 dead
+        self.onebot.call.side_effect = [
+            forward_page(node(segment("image", url=locator), sender={"nickname": "拒收人", "user_id": 6004}),
+                         group=GROUP + 1),
+        ]
+        await self.message(222, segment("forward", id="media_card_400"), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._fetch_next())
+        fail_once = {"hit": False}
+
+        async def reject_first_photo(method, **params):
+            if method == "sendPhoto" and not fail_once["hit"]:
+                fail_once["hit"] = True
+                raise TelegramError(400, {"description": "Bad Request: PHOTO_INVALID_DIMENSIONS"})
+            return await self.receipt(method, **params)
+
+        self.tg.call.side_effect = reject_first_photo
+        with self.assertLogs("bridge", "WARNING"):
+            while await self.bridge._send_next(GROUP + 1):
+                pass
+        self.tg.call.side_effect = self.receipt
+        fallback_call = self.tg.call.await_args_list[-2]
+        self.assertEqual(fallback_call.args, ("sendMessage",))
+        self.assertEqual(fallback_call.kwargs["parse_mode"], "HTML")
+        self.assertIn("<blockquote expandable>", fallback_call.kwargs["text"])
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM outbox WHERE state='dead'").fetchone()[0], 0)
+
+    async def test_disabling_expand_forwards_converts_pending_defer_anchor_to_text(self):
+        self.config.id_prefix = "＃"
+        self.open()
+        await self.message(230, segment("forward", id="pending_disable_fwd"), group=GROUP + 1)
+        # 延迟锚点生效：此时尚无 send_anchor，只有 pending expand_qq_forward
+        self.assertEqual(self.store.db.execute("SELECT kind, state FROM outbox").fetchall()[0][:],
+                         (FORWARD_EXPAND, "pending"))
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM outbox WHERE kind='send_anchor'").fetchone()[0], 0)
+
+        # 关闭 expand_forwards 后重启：pending defer_anchor 自动转为 pending 文本 send_anchor，不丢消息
+        self.config.archive["expand_forwards"] = False
+        self.open()
+        self.assertEqual(self.store.db.execute("SELECT state, last_error FROM outbox WHERE kind=?",
+                                               (FORWARD_EXPAND,)).fetchone()[:], ("dead", "forward_disabled"))
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        sent_text = self.latest_send()["text"]
+        self.assertNotIn("合并转发", sent_text)
+        self.assertIn("（内嵌 1 条未展开）", sent_text)
+        self.assertIn("＃", sent_text)
+
+        # 撤回镜像权（切为 tg_to_qq）时：defer_anchor 被剥离且不发往 TG
+        self.config.archive["expand_forwards"] = True
+        self.open()
+        await self.message(231, segment("forward", id="pending_revoke_fwd"), group=GROUP + 1)
+        revoked_routes = [
+            r if r.qq_group_id != GROUP + 1 else Route(GROUP + 1, CHAT, "tg_to_qq", tg_topic_live=TOPIC + 1)
+            for r in self.config.routes
+        ]
+        self.config = Config(dry_run=False, tg_token=f"{BOT}:synthetic", tg_bot_id=BOT,
+                             routes=revoked_routes, archive={"expand_forwards": True})
+        self.open()
+        self.assertFalse(await self.bridge._send_next(GROUP + 1))
+
+    async def test_single_photo_album_and_card_anchors_support_recall_qq_reply_and_tg_reverse_reply(self):
+        from test_qq_media import PNG, QQStub, Response
+
+        locator = "https://multimedia.nt.qq.com.cn/download?signature=link-anchor-test"
+        self.bridge.media_session = QQStub(*([Response(PNG)] * 6))
+        reverse = ReverseDelivery(self.bridge, self.onebot)
+        self.assertTrue(reverse.bind(BOT))
+
+        # 1) 单图锚（msg 301）
+        await self.message(301, segment("image", url=locator), segment("text", text="单图锚"))
+        self.assertTrue(await self.bridge._fetch_next())
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        single_anchor_id = int(self.get(301)["telegram_anchor"]["tg_message_id"])
+
+        # 2) 三图相册锚（msg 302）
+        await self.message(302, segment("image", url=locator + "&1"),
+                           segment("image", url=locator + "&2"),
+                           segment("image", url=locator + "&3"))
+        for _ in range(3):
+            self.assertTrue(await self.bridge._fetch_next())
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        album_detail = self.get(302)
+        album_anchor_id = int(album_detail["telegram_anchor"]["tg_message_id"])
+        album_media_ids = [int(m["tg_message_id"]) for m in album_detail["telegram_mappings"] if m["relation"] == "media"]
+        self.assertEqual(len(album_media_ids), 2)
+
+        # 3) 卡片锚（msg 303）
+        self.onebot.call.side_effect = [
+            forward_page(node(segment("image", url=locator + "&card"), segment("text", text="卡片内图"))),
+        ]
+        await self.message(303, segment("forward", id="card_anchor_rel"))
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._fetch_next())
+        self.assertTrue(await self.bridge._send_next(GROUP))  # 卡片锚
+        card_anchor_id = int(self.get(303)["telegram_anchor"]["tg_message_id"])
+        self.assertTrue(await self.bridge._send_next(GROUP))  # 节点图回复卡片锚
+
+        # 验证三类锚均支持 QQ 回复原生引用 + QQ 撤回批注
+        for idx, (target_qq, expected_tg) in enumerate(
+            ((301, single_anchor_id), (302, album_anchor_id), (303, card_anchor_id)), start=1
+        ):
+            reply_msg = 310 + idx
+            await self.message(reply_msg, segment("reply", id=str(target_qq)), segment("text", text=f"回复 {target_qq}"))
+            self.assertTrue(await self.bridge._send_next(GROUP))
+            self.assertEqual(self.latest_send()["reply_parameters"]["message_id"], expected_tg)
+
+            await self.recall(target_qq)
+            self.assertTrue(await self.bridge._send_next(GROUP))
+            self.assertEqual(self.latest_send()["reply_parameters"], {"message_id": expected_tg})
+            self.assertEqual(self.get(target_qq)["recall"]["annotation_state"], "confirmed")
+
+        # 验证 TG 反向回复：分别回复单图锚、相册第 3 张（relation='media' & kind='send_anchor'）、卡片锚，均解析为原生 QQ 回复
+        cursor = reverse.cursor(BOT)
+        self.now += 1000
+        targets = ((301, single_anchor_id, 2001), (302, album_media_ids[-1], 2002), (303, card_anchor_id, 2003))
+        updates = []
+        for _, tg_parent_id, upd_id in targets:
+            parent_msg = {
+                "message_id": tg_parent_id,
+                "chat": {"id": CHAT, "type": "supergroup"},
+                "message_thread_id": TOPIC,
+                "from": {"id": BOT, "is_bot": True},
+                "caption": "media caption",
+            }
+            updates.append(update(upd_id, self.now, reply_to_message=parent_msg, text=f"tg reply {upd_id}"))
+        reverse.ingest(BOT, cursor, updates)
+        self.onebot.call.side_effect = [sent(401), sent(402), sent(403)]
+        for expected_qq, _, upd_id in targets:
+            self.now += 61_000
+            self.assertTrue(await reverse.step(GROUP))
+            native = self.onebot.call.await_args.args[1]["message"]
+            self.assertEqual(native, [segment("reply", id=str(expected_qq)),
+                                      segment("text", text=f"tg reply {upd_id}")])
+
+    async def test_format_forward_html_empty_nodes_and_tiny_budget_plain_fallback(self):
+        # P1-2b/c: 空节点不得拼出空 <blockquote expandable>；极小 max_utf16 下 plain_fallback 严格 <= max_utf16
+        msg = {
+            "archive_key": "deadbeef12345678",
+            "group_id": GROUP,
+            "sender_label": "😀" * 40,
+            "source_at": self.now,
+            "time_origin": "received",
+            "is_backfill": 1,
+        }
+        empty_nodes = [
+            forward_card.CardNode(sender_label=None, sender_id=None, body=""),
+            forward_card.CardNode(sender_label=None, sender_id=None, body="↳ [合并转发]"),
+        ]
+        html_empty = _format_forward_html(
+            msg, empty_nodes, show_sender=False, group_label="测试群", id_prefix="＃", max_utf16=4096,
+        )
+        self.assertNotIn("<blockquote", html_empty)
+        self.assertIn("＃deadbeef", html_empty)
+
+        # 极小预算 + 超长 emoji 昵称/群名/前缀：_html_plain_utf16_len 严格不超过 max_utf16
+        for budget in (200, 120, 60):
+            with self.subTest(budget=budget):
+                out = _format_forward_html(
+                    msg,
+                    [forward_card.CardNode(sender_label="甲", sender_id=1, body="正文")],
+                    show_sender=True,
+                    group_label="🚀" * 80,
+                    id_prefix="＃" * 20,
+                    partial_note="（仅部分展开：节点数达上限）",
+                    max_utf16=budget,
+                )
+                self.assertLessEqual(_html_plain_utf16_len(out), budget)
+                self.assertIn("deadbeef", out)
+
+    async def test_html_prepare_text_field_does_not_corrupt_tags_when_file_id_collides(self):
+        # P1-3: 当 file_id 恰好与 HTML 标签词 b/blockquote/expandable 或实体词 amp/lt 相撞时，只脱敏标签外文本段
+        self.config.id_prefix = "＃"
+        self.open()
+        # 构造带碰撞 file_id 的消息与 HTML 文本锚
+        raw_event = qq_event(
+            [
+                segment("text", text="测试 b blockquote expandable & <x>"),
+                segment("image", file_id="b"),
+                segment("image", file_id="blockquote"),
+                segment("image", file_id="expandable"),
+                segment("image", file_id="amp"),
+                segment("image", file_id="lt"),
+            ],
+            group=GROUP + 1, msg_id=401,
+        )
+        msg_id, _ = self.store.insert_message(
+            GROUP + 1, 401, raw_json=raw_event, body="[合并转发]",
+            sender_id=100, sender_label="测试用户", route_id=self.store.route_ids[GROUP + 1],
+        )
+        html_body = (
+            "<b>＃测试用户</b> · 测试群 · 12-03 00:00\n"
+            "<blockquote expandable>甲: b blockquote expandable &amp; &lt;tag&gt;</blockquote>\n"
+            "完整内容：归档 ＃12345678"
+        )
+        job_id = self.store.enqueue(
+            "send_anchor",
+            {"text": html_body, "parse_mode": "HTML", "_text_projected": True},
+            message_id=msg_id,
+        )
+        self.assertTrue(self.store.egress.bind(BOT, BOT))
+        claimed = self.bridge._claim_tg_job((GROUP + 1,), BOT)
+        self.assertIsNotNone(claimed)
+        job, spec = claimed
+        self.assertEqual(job["id"], job_id)
+        self.assertIsNotNone(spec)
+        sent_html = spec["params"]["text"]
+        self.assertEqual(spec["params"]["parse_mode"], "HTML")
+        # 标签和实体必须完好
+        self.assertIn("<b>＃测试用户</b>", sent_html)
+        self.assertIn("<blockquote expandable>", sent_html)
+        self.assertIn("</blockquote>", sent_html)
+        self.assertIn("&amp;", sent_html)
+        self.assertIn("&lt;tag&gt;", sent_html)
+        self.assertNotIn("<[图片]", sent_html)
+        self.assertNotIn("<[媒体]", sent_html)
+        # 标签外正文中的敏感词已被脱敏
+        self.assertIn("甲: [图片] [图片] [图片] &amp; &lt;tag&gt;", sent_html)
+
+    async def test_forward_zero_node_failure_falls_back_to_text_anchor(self):
+        # P1-4: expand_qq_forward 0 节点彻底失败时回退为文本锚，不静默丢消息
+        self.config.id_prefix = "＃"
+        self.open()
+        self.onebot.call.side_effect = [{"status": "failed", "retcode": 100, "data": None}]
+        await self.message(402, segment("forward", id="fail_zero_nodes"), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertEqual(self.get(402, group=GROUP + 1)["forwards"][0]["state"], "failed")
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        sent_text = self.latest_send()["text"]
+        self.assertIn("（内嵌 1 条未展开）", sent_text)
+        self.assertNotIn("合并转发", sent_text)
+        self.assertNotIn("action_rejected", sent_text)
+        self.assertIsNotNone(self.get(402, group=GROUP + 1)["telegram_anchor"])
+
+    async def test_partial_nested_forward_expansion_distinguishes_from_unexpanded(self):
+        # P2-3: 单个内嵌子转发已部分展开后触及 node_limit，不应仍显示「内嵌 1 条未展开」
+        self.config.archive["forward_max_nodes"] = 3
+        self.config.id_prefix = "＃"
+        self.open()
+        self.onebot.call.side_effect = [
+            forward_page(node(segment("forward", id="nested_partial_child")), group=GROUP + 1),
+            forward_page(
+                node(segment("text", text="子项1")),
+                node(segment("text", text="子项2")),
+                node(segment("text", text="子项3_超限")),
+                group=GROUP + 1,
+            ),
+        ]
+        await self.message(403, segment("forward", id="nested_partial_root"), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        sent_text = self.latest_send()["text"]
+        self.assertIn("子项1", sent_text)
+        self.assertIn("子项2", sent_text)
+        self.assertNotIn("内嵌 1 条未展开", sent_text)
 
 
 if __name__ == "__main__":

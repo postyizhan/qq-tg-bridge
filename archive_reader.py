@@ -742,8 +742,10 @@ class Archive:
             if redacted:
                 cleaned = visible_text(redacted, SENDER_LIMIT, has_media=bool(media), redact=redact).strip()
                 sender_label = cleaned or None
+        raw_sender_id = node["sender_id"] if "sender_id" in node.keys() else None
+        sender_id = str(raw_sender_id) if type(raw_sender_id) is int and raw_sender_id > 0 else None
         return {"archive_id": node["archive_key"], "parent_archive_id": node["parent_key"],
-                "sender_label": sender_label,
+                "sender_label": sender_label, "sender_id": sender_id,
                 "body": visible_text(node["body"], qq_content.MAX_NODE_TEXT, has_media=bool(media), redact=redact),
                 "reason": node["reason"],
                 "media_ids": [str(row["media_id"]) for row in media]}
@@ -819,7 +821,8 @@ class Archive:
             JOIN routes AS r ON r.id = {route} AND r.group_id = mm.group_id AND r.tg_chat_id = mm.tg_chat_id
             WHERE mm.group_id = ? AND mm.qq_message_id = ? AND o.message_id = ?
                 AND (? IS NULL OR r.id = ?)
-                AND mm.relation IN ('anchor', 'part', 'media', 'recall') AND o.kind = 'send_' || mm.relation
+                AND mm.relation IN ('anchor', 'part', 'media', 'recall')
+                AND (o.kind = 'send_' || mm.relation OR (mm.relation = 'media' AND o.kind = 'send_anchor'))
                 AND coalesce(mm.tg_topic_id, 0) = CASE WHEN json_valid(r.topic_map) THEN
                     CASE WHEN ? THEN coalesce(json_extract(r.topic_map, '$.history'),
                                               json_extract(r.topic_map, '$.live'), 0)

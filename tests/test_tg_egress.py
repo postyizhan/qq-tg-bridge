@@ -612,3 +612,159 @@ class EgressTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(data)
         self.assertEqual(result["message"]["body"], "fixture body 3")
         self.assertIsNone(result["message"]["telegram_anchor"])
+
+    async def test_split_unstarted_album_on_send_anchor_strips_caption_and_chains_overflow(self):
+        cfg = Config(routes=list(ROUTES), dry_run=False, tg_token=f"{BOT}:synthetic",
+                     ratelimit={"tg_per_chat_per_min": 2, "tg_global_per_sec": 30})
+        runtime = self.open_store(cfg=cfg)
+        self.assertTrue(self.store.egress.bind(BOT, 0))
+        msg_id, _ = self.store.insert_message(101, 501, body="[图片]" * 4, route_id=self.store.route_ids[101])
+        mids = []
+        for idx in range(4):
+            mid = self.store.attach_media(
+                msg_id, kind="image", ordinal=idx, state="stored",
+                relative_path=f"media/sha256/00/{'0' * 64}", bytes=10, sha256="0" * 64, mime="image/png",
+            )
+            mids.append(mid)
+        anchor_id = self.store.enqueue(
+            "send_anchor",
+            {"media_ids": mids, "caption": "抬头\n四图配文", "fallback_text": "抬头\n[图片]", "_text_projected": True},
+            message_id=msg_id,
+        )
+        # 同时验证 defer_anchor 任务计入 MIRROR_WORK 积压统计
+        self.store.enqueue("fetch_qq_image", {"media_id": mids[0], "defer_anchor": True}, message_id=msg_id)
+        self.store.enqueue("expand_qq_forward", {"id": "tok", "defer_anchor": True}, message_id=msg_id)
+        self.assertEqual(self.store.egress.backlog(self.now)["realtime"]["count"], 3)
+
+        job, spec = runtime._claim_tg_job((101,), BOT)
+        self.assertEqual(job["id"], anchor_id)
+        self.assertEqual(self.store.egress.held(job)["units"], 2)
+        self.assertEqual(spec["method"], "sendMediaGroup")
+        self.assertEqual(len(spec["media"]), 2)
+        self.assertEqual(spec["album_caption"], "抬头\n四图配文")
+
+        overflow = self.store.db.execute(
+            "SELECT * FROM outbox WHERE kind = 'send_media' AND message_id = ?", (msg_id,)
+        ).fetchall()
+        self.assertEqual(len(overflow), 1)
+        overflow_payload = json.loads(overflow[0]["payload_json"])
+        self.assertEqual(overflow[0]["depends_on"], anchor_id)
+        self.assertEqual(overflow_payload["media_ids"], mids[2:])
+        self.assertNotIn("caption", overflow_payload)
+        self.assertNotIn("fallback_text", overflow_payload)
+        self.assertNotIn("parse_mode", overflow_payload)
+        self.assertTrue(runtime._start_tg_job(job))
+        self.assertTrue(runtime._finish_tg_job(job, spec, {"message_ids": [701, 702], "topic": 7}))
+        self.assertEqual(self.store.db.execute("SELECT sum(units) FROM tg_egress_spend").fetchone()[0], 2)
+
+    async def test_stub_tg_supports_send_media_group_and_send_video(self):
+        import stub_tg
+
+        with patch.object(stub_tg, "SENT", []):
+            media_json = json.dumps([
+                {"type": "photo", "media": "attach://item0", "caption": "合集抬头"},
+                {"type": "photo", "media": "attach://item1"},
+            ])
+
+            class FakePart:
+                def __init__(self, name, value, filename=None):
+                    self.name = name
+                    self._value = value
+                    self.filename = filename
+                    self._read = False
+
+                async def text(self):
+                    return self._value
+
+                async def read_chunk(self):
+                    if self._read:
+                        return b""
+                    self._read = True
+                    return self._value
+
+            async def multipart_iter():
+                for part in (
+                    FakePart("chat_id", str(CHAT)),
+                    FakePart("message_thread_id", "7"),
+                    FakePart("media", media_json),
+                    FakePart("item0", b"img0", filename="a.png"),
+                    FakePart("item1", b"img1", filename="b.png"),
+                ):
+                    yield part
+
+            async def get_multipart():
+                return multipart_iter()
+
+            req_album = SimpleNamespace(
+                content_type="multipart/form-data",
+                match_info={"method": "sendMediaGroup"},
+                multipart=get_multipart,
+            )
+            resp_album = await stub_tg.record(req_album)
+            album_body = json.loads(resp_album.text)
+            self.assertTrue(album_body["ok"])
+            self.assertEqual(len(album_body["result"]), 2)
+            self.assertEqual([item["message_id"] for item in album_body["result"]], [1, 2])
+            self.assertEqual(album_body["result"][0]["message_thread_id"], 7)
+
+            async def video_json():
+                return {"chat_id": CHAT}
+
+            req_video = SimpleNamespace(
+                content_type="application/json",
+                match_info={"method": "sendVideo"},
+                json=video_json,
+            )
+            resp_video = await stub_tg.record(req_video)
+            self.assertEqual(json.loads(resp_video.text)["result"]["message_id"], 3)
+
+    async def test_album_anchor_local_error_fallback_charges_one_unit_and_never_splits(self):
+        # P1-1: 相册 send_anchor 在 start() 前因 LOCAL_ERRORS 进入 fallback 后，下次 claim 按 1 计费且不误拆相册
+        cfg = Config(routes=list(ROUTES), dry_run=False, tg_token=f"{BOT}:synthetic",
+                     ratelimit={"tg_per_chat_per_min": 4, "tg_global_per_sec": 4})
+        runtime = self.open_store(cfg=cfg)
+        self.assertTrue(self.store.egress.bind(BOT, 0))
+        msg_id, _ = self.store.insert_message(101, 502, body="[图片]" * 4 + " 配文", route_id=self.store.route_ids[101])
+        mids = []
+        for idx in range(4):
+            mid = self.store.attach_media(
+                msg_id, kind="image", ordinal=idx, state="stored",
+                relative_path=f"media/sha256/00/{idx:064x}", bytes=10, sha256=f"{idx:064x}", mime="image/png",
+            )
+            mids.append(mid)
+        anchor_id = self.store.enqueue(
+            "send_anchor",
+            {"media_ids": mids, "caption": "抬头\n配文", "fallback_text": "抬头\n[图片][图片][图片][图片] 配文",
+             "_text_projected": True},
+            message_id=msg_id,
+        )
+        # 首次 claim 后模拟 open_original 在 start() 前报 original_missing（attempts 仍为 0）
+        job1, spec1 = runtime._claim_tg_job((101,), BOT)
+        self.assertEqual(job1["id"], anchor_id)
+        self.assertEqual(spec1["method"], "sendMediaGroup")
+        with self.assertLogs("bridge", "WARNING"):
+            runtime._fail_tg_job(job1, "original_missing", method=spec1["method"])
+        self.assertEqual(self.store.db.execute("SELECT attempts, state FROM outbox WHERE id=?", (anchor_id,)).fetchone()[:],
+                         (0, "pending"))
+
+        # 调紧限流上限至 2（小于原相册 4 张），并预扣 1 单位，仅剩 1 单位额度
+        runtime.cfg = Config(routes=list(ROUTES), dry_run=False, tg_token=f"{BOT}:synthetic",
+                             ratelimit={"tg_per_chat_per_min": 2, "tg_global_per_sec": 2})
+        self.store.db.execute(
+            "INSERT INTO tg_egress_spend(bot_id, chat_id, priority, units, started_at) VALUES (?, ?, 0, 1, ?)",
+            (BOT, CHAT, self.now),
+        )
+        claimed = runtime._claim_tg_job((101,), BOT)
+        self.assertIsNotNone(claimed)
+        job2, spec2 = claimed
+        self.assertEqual(job2["id"], anchor_id)
+        self.assertEqual(spec2["method"], "sendMessage")
+        self.assertEqual(self.store.egress.held(job2)["units"], 1)
+        # 不得误调 _split_unstarted_album 拆出 send_media
+        self.assertEqual(self.store.db.execute(
+            "SELECT count(*) FROM outbox WHERE kind='send_media' AND message_id=?", (msg_id,)
+        ).fetchone()[0], 0)
+        self.assertTrue(runtime._start_tg_job(job2))
+        self.assertTrue(runtime._finish_tg_job(job2, spec2, {"message_id": 755, "topic": 7}))
+        # 预扣 1 + 本次文本锚 1 == 2（而非 1 + 4 = 5）
+        self.assertEqual(self.store.db.execute("SELECT sum(units) FROM tg_egress_spend").fetchone()[0], 2)

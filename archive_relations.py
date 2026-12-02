@@ -85,7 +85,8 @@ _SCHEMA = (
         body TEXT NOT NULL,
         search_text TEXT NOT NULL,
         reason TEXT,
-        sender_label TEXT
+        sender_label TEXT,
+        sender_id INTEGER
     )""",
     """CREATE INDEX IF NOT EXISTS qq_forward_nodes_order ON qq_forward_nodes(forward_id, id)""",
     """CREATE TABLE IF NOT EXISTS qq_forward_media (
@@ -99,7 +100,7 @@ _SCHEMA = (
 CONFIRMED_TG = """
     FROM msg_map AS mm
     JOIN outbox AS o ON o.id = mm.outbox_id AND o.state = 'done' AND o.last_error IS NULL
-        AND o.kind = 'send_' || mm.relation
+        AND (o.kind = 'send_' || mm.relation OR (mm.relation = 'media' AND o.kind = 'send_anchor'))
     JOIN messages AS m ON m.id = o.message_id AND m.group_id = mm.group_id AND m.qq_message_id = mm.qq_message_id
         AND (m.route_id IS NULL OR m.route_id = o.route_id)
     JOIN routes AS r ON r.id = o.route_id AND r.group_id = mm.group_id AND r.tg_chat_id = mm.tg_chat_id
@@ -175,11 +176,16 @@ class ArchiveRelations:
                 ("qq_forwards", "verified_by",
                  "TEXT CHECK (verified_by IS NULL OR verified_by IN ('response', 'request'))"),
                 ("qq_forward_nodes", "sender_label", "TEXT"),
+                ("qq_forward_nodes", "sender_id", "INTEGER"),
             ):
                 if not self.db.execute(
                     f"SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?", (column,)
                 ).fetchone():
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            self.db.execute("""
+                CREATE INDEX IF NOT EXISTS qq_forward_nodes_sender
+                ON qq_forward_nodes(sender_id) WHERE sender_id IS NOT NULL
+            """)
 
     def confirmed_anchor(self, group, qq_id, target):
         return self.db.execute("SELECT mm.*, m.archive_key " + CONFIRMED_TG + """
@@ -228,19 +234,38 @@ class ArchiveRelations:
         """, ("text", None, None, job_id) if mapped is None else
               ("native", mapped["qq_message_id"], mapped["archive_key"], job_id))
 
-    def add_forward(self, message_id, ordinal, token, enabled, priority, simulation):
+    def add_forward(self, message_id, ordinal, token, enabled, priority, simulation, *,
+                    defer_anchor=False, depends_on=None):
         reason = "forward_disabled" if not enabled else "unsupported_reference" if token is None else None
         state = "disabled" if not enabled else "unsupported" if reason else "pending"
         forward = self.db.execute("""
             INSERT INTO qq_forwards(archive_key, message_id, ordinal, state, reason) VALUES (?, ?, ?, ?, ?)
         """, (uuid.uuid4().hex, message_id, ordinal, state, reason)).lastrowid
         if reason is None:
-            job = self.store.enqueue(FORWARD_EXPAND, {"id": token, **simulation}, priority=priority,
-                                     message_id=message_id)
+            payload = {"id": token, **simulation}
+            if defer_anchor:
+                payload["defer_anchor"] = True
+            job = self.store.enqueue(FORWARD_EXPAND, payload, priority=priority,
+                                     message_id=message_id, depends_on=depends_on)
             self.db.execute("UPDATE qq_forwards SET job_id = ? WHERE id = ?", (job, forward))
+            return job
+        return None
 
     def configure_forwards(self, groups, enabled):
         allowed = json.dumps(tuple(groups) if enabled else ())
+        # 收集因关闭转发展开而失效的延迟锚点，供调用方补建文本锚防止丢消息
+        deferred = self.db.execute("""
+            SELECT job.message_id, job.priority, r.group_id,
+                   CASE WHEN json_valid(job.payload_json)
+                        THEN json_type(job.payload_json, '$.simulation_only') IS 'true' ELSE 0 END AS simulation_only
+            FROM outbox AS job JOIN routes AS r ON r.id = job.route_id
+            WHERE job.state = 'pending' AND job.kind = ? AND job.route_id IN (
+                SELECT id FROM routes WHERE group_id NOT IN (SELECT value FROM json_each(?))
+            )
+            AND CASE WHEN json_valid(job.payload_json)
+                THEN json_type(job.payload_json, '$.defer_anchor') = 'true' END
+            ORDER BY job.id
+        """, (FORWARD_EXPAND, allowed)).fetchall()
         self.db.execute("""
             UPDATE outbox SET state = 'dead', last_error = 'forward_disabled', payload_json = '{}'
             WHERE state = 'pending' AND kind = ? AND route_id IN (
@@ -253,12 +278,15 @@ class ArchiveRelations:
                 SELECT id FROM outbox WHERE kind = ? AND state = 'dead' AND last_error = 'forward_disabled'
             )
         """, (FORWARD_EXPAND,))
+        return [dict(row) | {"simulation_only": bool(row["simulation_only"])} for row in deferred]
 
-    def add_forward_node(self, forward, parent, body, search_text, reason, sender_label=None):
+    def add_forward_node(self, forward, parent, body, search_text, reason, sender_label=None, sender_id=None):
+        sender_id = sender_id if valid_int(sender_id) else None
         return self.db.execute("""
-            INSERT INTO qq_forward_nodes(archive_key, forward_id, parent_id, body, search_text, reason, sender_label)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (uuid.uuid4().hex, forward, parent, body, search_text, reason, sender_label)).lastrowid
+            INSERT INTO qq_forward_nodes(archive_key, forward_id, parent_id, body, search_text, reason,
+                                         sender_label, sender_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (uuid.uuid4().hex, forward, parent, body, search_text, reason, sender_label, sender_id)).lastrowid
 
     def add_recall(self, event, route, message_id, now, dry_run):
         group = route.qq_group_id

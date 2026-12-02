@@ -21,7 +21,8 @@ IDLE_TIMEOUT = 15
 SEND_TIMEOUT = TG_SEND_TIMEOUT
 CLAIM_TIMEOUT = TG_CLAIM_TIMEOUT
 POLL_INTERVAL = 1
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
+VERSION_WARN_INTERVAL = 60
 
 
 class ProtocolError(ValueError):
@@ -109,6 +110,7 @@ class DeliveryServer:
         self.groups: set[int] = set()
         self.busy: set[int] = set()
         self.stopping = False
+        self._version_warn_at: float = float("-inf")
 
     def _compatible(self, hello):
         cfg = self.bridge.cfg
@@ -140,6 +142,14 @@ class DeliveryServer:
                 await _write(writer, {"error": "restore_held"})
                 return
             if not self._compatible(hello):
+                if hello.get("op") == "hello" and hello.get("version") != PROTOCOL_VERSION:
+                    now = loop.time()
+                    if now - self._version_warn_at >= VERSION_WARN_INTERVAL:
+                        self._version_warn_at = now
+                        LOG.warning(
+                            "拒绝不兼容的发送器协议版本（收到 %r，期望 %s），请同步升级收发进程",
+                            hello.get("version"), PROTOCOL_VERSION,
+                        )
                 await _write(writer, {"error": "incompatible_sender"})
                 return
             group, bot_id = hello["group"], hello["bot_id"]

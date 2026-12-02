@@ -9,6 +9,7 @@ import errno
 import json
 import logging
 import os
+import re
 import signal
 import shutil
 import sqlite3
@@ -17,12 +18,14 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
+from html import escape as html_escape, unescape as html_unescape
 from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO
 
 import aiohttp
 
+import forward_card
 import qq_content
 import qq_media
 import tg_egress
@@ -51,6 +54,8 @@ FORWARD_SOURCE_LIMIT = 256
 TG_PHOTO_MAX = 10_000_000
 TG_DOCUMENT_MAX = 50_000_000
 TG_VIDEO_MAX = 50_000_000
+TG_CAPTION_MAX = 1024
+CAPTION_BODY_MAX = 900
 TG_SEND_TIMEOUT = 150
 TG_CLAIM_TIMEOUT = TG_SEND_TIMEOUT + 15
 LEGACY_REVERSE_ERROR = "TG → QQ 回传请使用 split_bridge.py，兼容入口只接受 QQ → TG 路由"
@@ -351,6 +356,51 @@ _FORWARD_PARTIAL_REASONS = {
     "unverified_forward": "子转发标识校验未通过",
 }
 _FORWARD_NOTE_REASONS = {"cycle", "repeated_reference"}
+_HTML_TAG = re.compile(r"<[^>]+>")
+
+
+def _utf16_len(text: str) -> int:
+    return sum(1 + (ord(ch) > 0xFFFF) for ch in text)
+
+
+def _html_plain_utf16_len(html_text: str) -> int:
+    """按 Telegram 规则剥离标签并反转义实体后统计 UTF-16 码元。"""
+    return _utf16_len(html_unescape(_HTML_TAG.sub("", html_text)))
+
+
+def _redact_html_text(html_text: str, redact) -> str:
+    """仅对 HTML 标签外的文本段执行脱敏，反转义后再重新转义，避免破坏标签与实体。"""
+    parts: list[str] = []
+    pos = 0
+    for match in _HTML_TAG.finditer(html_text):
+        if match.start() > pos:
+            segment = html_unescape(html_text[pos:match.start()])
+            parts.append(html_escape(redact(segment), quote=False))
+        parts.append(match.group(0))
+        pos = match.end()
+    if pos < len(html_text):
+        segment = html_unescape(html_text[pos:])
+        parts.append(html_escape(redact(segment), quote=False))
+    return "".join(parts)
+
+
+def _truncate_utf16(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    units = 0
+    end = 0
+    for idx, ch in enumerate(text):
+        cost = 1 + (ord(ch) > 0xFFFF)
+        if units + cost > limit:
+            break
+        units += cost
+        end = idx + 1
+    return text[:end]
+
+
+def _sanitize_tg_forward_placeholder(text: str) -> str:
+    """仅用于 TG 呈现：去除正文中系统生成的「合并转发」占位，不改动归档库原文。"""
+    return text.replace("[合并转发]", "（内嵌 1 条未展开）")
 
 
 def _truncate_node_text(text: str, limit: int = qq_content.MAX_NODE_TEXT) -> str:
@@ -374,53 +424,21 @@ def _forward_sender_label(event: dict[str, Any]) -> str | None:
 
 
 def _forward_partial_notice(reason: str, content: qq_content.ForwardExpansion) -> str:
-    detail = _FORWARD_PARTIAL_REASONS.get(reason, reason)
+    detail = _FORWARD_PARTIAL_REASONS.get(reason, "部分内容未展开")
     if reason in _FORWARD_NOTE_REASONS:
-        return f"（说明：{detail}，{reason}）"
+        return f"（说明：{detail}）"
     if reason == "node_limit" and content.expected_nodes > len(content.nodes):
-        return f"（仅部分展开：{detail}，已展开 {len(content.nodes)}/至少 {content.expected_nodes} 条，{reason}）"
-    return f"（仅部分展开：{detail}，{reason}）"
+        return f"（仅部分展开：{detail}，已展开 {len(content.nodes)}/至少 {content.expected_nodes} 条）"
+    return f"（仅部分展开：{detail}）"
 
 
-def _build_forward_summary(rendered_lines: list[str], archive_key: str, max_text: int,
-                           partial_notice: str = "") -> str:
-    limit = min(1600, max_text)
-    header = "[合并转发]"
-    full_parts = [header, *rendered_lines]
-    if partial_notice:
-        full_parts.append(partial_notice)
-    full_text = "\n".join(full_parts)
-    if len(full_text) <= limit:
-        return full_text
-
-    archive_hint = "已展开内容见归档" if partial_notice else "完整内容见归档"
-    overflow_template = f"… 还有 {{count}} 条节点未显示，{archive_hint} #{archive_key[:8]}"
-    partial_cost = (1 + len(partial_notice)) if partial_notice else 0
-
-    shown: list[str] = []
-    used = 0
-    total = len(rendered_lines)
-    for idx, line in enumerate(rendered_lines):
-        rem_after = total - idx - 1
-        overflow_cost = (1 + len(overflow_template.format(count=rem_after))) if rem_after > 0 else 0
-        footer_cost = overflow_cost + partial_cost
-        if len(header) + used + 1 + len(line) + footer_cost <= limit:
-            shown.append(line)
-            used += 1 + len(line)
-            continue
-        if not shown:
-            line_budget = limit - len(header) - footer_cost - 1
-            if line_budget > len(_NODE_TRUNCATE_SUFFIX):
-                shown.append(_truncate_node_text(line, line_budget))
-        break
-
-    remaining = total - len(shown)
-    parts = [header, *shown]
-    if remaining > 0:
-        parts.append(overflow_template.format(count=remaining))
-    if partial_notice:
-        parts.append(partial_notice)
-    return "\n".join(parts)
+def _forward_card_partial_note(reason: str, content: qq_content.ForwardExpansion) -> str:
+    detail = _FORWARD_PARTIAL_REASONS.get(reason, "部分内容未展开")
+    if reason in _FORWARD_NOTE_REASONS:
+        return detail
+    if reason == "node_limit" and content.expected_nodes > len(content.nodes):
+        return f"仅部分展开：{detail}，已展开 {len(content.nodes)}/至少 {content.expected_nodes} 条"
+    return f"仅部分展开：{detail}"
 
 
 def _tagify(text: str) -> str:
@@ -435,15 +453,7 @@ def _tagify(text: str) -> str:
     return "".join(out).strip("_")[:32] or "unknown"
 
 
-def _archive_parts(message, show_sender: bool, max_text: int, *,
-                   group_label: str | None = None, tz_name: str | None = None,
-                   hashtag_sender: bool = False, hashtag_group: bool = False,
-                   id_prefix: str = "#", redact=None) -> list[str]:
-    """Split along code point boundaries within Telegram's UTF-16 budget.
-
-    Heading is human-first (`[11-30 08:59] #发送者 · 群名 · #短ID`) so both the
-    sender and the archive id are clickable Telegram hashtags.
-    """
+def _format_stamp(message, tz_name: str | None) -> str:
     tz = timezone.utc
     if tz_name:
         try:
@@ -455,26 +465,251 @@ def _archive_parts(message, show_sender: bool, max_text: int, *,
     stamp = source.strftime("%m-%d %H:%M")
     if message["time_origin"] == "received":
         stamp += "(接收)"
+    return stamp
+
+
+def _archive_heading(message, show_sender: bool, *,
+                     group_label: str | None = None, tz_name: str | None = None,
+                     hashtag_sender: bool = False, hashtag_group: bool = False,
+                     id_prefix: str = "#", redact=None, html: bool = False) -> str:
+    """构造归档消息公共抬头（支持纯文本与 HTML）。"""
+    stamp = _format_stamp(message, tz_name)
     project = redact or (lambda text: text)
-    bits = []
+    bits: list[str] = []
     if show_sender:
         raw = project(" ".join(message["sender_label"].split()))[:40]
-        # 开启 hashtag_sender 时把 # 直接加在名字上（空格/标点转下划线），
-        # 这样点名字就是一个真正的话题标签，能搜到这个人的全部发言。
-        bits.append("#" + _tagify(raw) if (hashtag_sender and raw) else raw)
+        if raw:
+            bit = "#" + _tagify(raw) if hashtag_sender else raw
+            bits.append(f"<b>{html_escape(bit, quote=False)}</b>" if html else bit)
     group_text = project(" ".join(group_label.split()))[:80] if isinstance(group_label, str) else ""
     group_text = group_text or str(message["group_id"])
-    bits.append("#" + _tagify(group_text) if (hashtag_group and group_label) else group_text)
-    # 归档编号紧贴 #，点开/复制都是完整标签（主人 2026-11-30 明确要求这种写法）
-    bits.append(id_prefix[:32] + message["archive_key"][:8])
-    heading = f"[{stamp}] " + " · ".join(b for b in bits if b)
+    group_bit = "#" + _tagify(group_text) if (hashtag_group and group_label) else group_text
+    bits.append(html_escape(group_bit, quote=False) if html else group_bit)
+    # 归档编号紧贴 id_prefix，点开/复制都是完整标签
+    id_bit = id_prefix[:32] + message["archive_key"][:8]
+    bits.append(html_escape(id_bit, quote=False) if html else id_bit)
+    stamp_part = html_escape(stamp, quote=False) if html else stamp
+    heading = f"[{stamp_part}] " + " · ".join(b for b in bits if b)
     if message["is_backfill"]:
         heading = "[历史] " + heading
+    return heading if html else project(heading)
 
-    heading = project(heading)
-    body = project(message["body"] or "[空消息]")
+
+def _clean_caption_body(event: dict[str, Any] | None, mirrored_ordinals: set[int] | frozenset[int],
+                        fallback_body: str) -> str:
+    """仅用于 TG caption 构造：剔除已随本条媒体发出的 [图片] 占位，保留正文与其它段。"""
+    if isinstance(event, dict) and isinstance(raw_message := event.get("message"), list):
+        texts: list[str] = []
+        for ordinal, seg in enumerate(raw_message):
+            if not isinstance(seg, dict):
+                continue
+            kind = seg.get("type")
+            data = seg.get("data")
+            if not isinstance(data, dict):
+                data = {}
+            if kind == "text":
+                texts.append(str(data.get("text", "")))
+            elif kind == "image":
+                if ordinal not in mirrored_ordinals:
+                    texts.append("[图片]")
+            elif kind == "at":
+                qq = str(data.get("qq", ""))
+                texts.append("" if qq == "all" else f"@{qq}")
+            elif kind == "face":
+                texts.append("")
+            elif isinstance(kind, str) and (content := qq_content.content_text(kind, data)) is not None:
+                texts.append(content)
+            elif kind == "reply":
+                continue
+            elif isinstance(kind, str) and kind in qq_media.MEDIA_KINDS and data.get("name"):
+                texts.append(f"[{kind} {data['name']}]")
+            else:
+                texts.append(f"[{kind}]")
+        body = "".join(texts).strip()
+    else:
+        body = (fallback_body or "").strip()
+    return _sanitize_tg_forward_placeholder(body)
+
+
+def _format_media_notice(media, *, reason: str | None = None, redact=None) -> str:
+    """将内部媒体错误码映射为面向 TG 的自然语言提示，禁止暴露内部码。"""
+    code = reason or media["reason"] or media["mirror_reason"]
+    name = qq_media.checked_name(media)
+    if name and redact is not None and redact.hides_name(name):
+        name = None
+    if code == "tg_payload_limit":
+        text = "附件过大，仅本地存档"
+    elif media["state"] != "stored" or code is not None:
+        text = "附件未存档"
+    else:
+        return ""
+    return f"{name} · {text}" if name else text
+
+
+def _format_forward_html(
+    message,
+    nodes: list[forward_card.CardNode] | tuple[forward_card.CardNode, ...],
+    *,
+    show_sender: bool,
+    group_label: str | None = None,
+    tz_name: str | None = None,
+    id_prefix: str = "#",
+    partial_note: str = "",
+    max_utf16: int = 4096,
+    is_caption: bool = False,
+    redact=None,
+) -> str:
+    """构造合并转发 TG HTML 文本/caption（固定首尾行 + 可选 expandable_blockquote）。"""
+    project = redact or (lambda text: text)
+    prefix = id_prefix[:32]
+    stamp = _format_stamp(message, tz_name)
+    group_text = project(" ".join(group_label.split()))[:80] if isinstance(group_label, str) else ""
+    group_text = group_text or str(message["group_id"])
+    sender_text = project(" ".join(message["sender_label"].split()))[:40] if show_sender else ""
+
+    def _build_top(cur_sender: str, cur_group: str) -> str:
+        bits: list[str] = []
+        if show_sender and cur_sender:
+            bits.append(f"<b>{html_escape(prefix + cur_sender, quote=False)}</b>")
+        if cur_group:
+            bits.append(html_escape(cur_group, quote=False))
+        bits.append(html_escape(stamp, quote=False))
+        head = " · ".join(bits)
+        return "[历史] " + head if message["is_backfill"] else head
+
+    top = _build_top(sender_text, group_text)
+
+    short_id = message["archive_key"][:8]
+    clean_partial = project(partial_note).strip() if partial_note else ""
+    content_label = "已展开内容" if clean_partial else "完整内容"
+    archive_line = f"{content_label}：归档 {html_escape(prefix + short_id, quote=False)}"
+    bottom = f"{html_escape(clean_partial, quote=False)}\n{archive_line}" if clean_partial else archive_line
+
+    limit = min(TG_CAPTION_MAX, max_utf16) if is_caption else min(4096, max_utf16)
+
+    def _fit_plain_fallback() -> str:
+        candidate = f"{top}\n{bottom}"
+        if _html_plain_utf16_len(candidate) <= limit:
+            return candidate
+        candidate = f"{top}\n{archive_line}"
+        if _html_plain_utf16_len(candidate) <= limit:
+            return candidate
+        archive_u16 = _html_plain_utf16_len(archive_line)
+        top_budget = limit - archive_u16 - 1
+        if top_budget > 0:
+            cur_sender = sender_text
+            cur_group = group_text
+            base_no_group_u16 = _html_plain_utf16_len(_build_top(cur_sender, ""))
+            if base_no_group_u16 + 3 < top_budget and cur_group:
+                group_avail = top_budget - base_no_group_u16 - 3
+                if _utf16_len(cur_group) > group_avail:
+                    cur_group = (
+                        _truncate_utf16(cur_group, group_avail - 1) + "…"
+                        if group_avail > 1 else _truncate_utf16(cur_group, group_avail)
+                    )
+            else:
+                cur_group = ""
+            if _html_plain_utf16_len(_build_top(cur_sender, cur_group)) > top_budget and cur_sender:
+                base_no_sender_u16 = _html_plain_utf16_len(_build_top("", cur_group))
+                sender_avail = top_budget - base_no_sender_u16 - _utf16_len(prefix) - 3
+                if sender_avail > 1:
+                    cur_sender = _truncate_utf16(cur_sender, sender_avail - 1) + "…"
+                elif sender_avail == 1:
+                    cur_sender = _truncate_utf16(cur_sender, 1)
+                else:
+                    cur_sender = ""
+            shrunk = f"{_build_top(cur_sender, cur_group)}\n{archive_line}"
+            if _html_plain_utf16_len(shrunk) <= limit:
+                return shrunk
+        if archive_u16 <= limit:
+            return archive_line
+        compact_id = f"归档 {prefix}{short_id}"
+        if _utf16_len(compact_id) <= limit:
+            return html_escape(compact_id, quote=False)
+        if _utf16_len(short_id) <= limit:
+            return html_escape(short_id, quote=False)
+        return html_escape(_truncate_utf16(short_id, limit), quote=False)
+
+    node_lines: list[str] = []
+    for node in nodes:
+        body = project(node.body).replace("↳", "").replace("[合并转发]", "").strip()
+        if node.unexpanded_nested > 0:
+            nested_note = f"（内嵌 {node.unexpanded_nested} 条未展开）"
+            body = f"{body} {nested_note}" if body else nested_note
+        elif not body and node.has_media:
+            body = "[图片]"
+        who = " ".join(project(node.sender_label).replace("↳", "").split()) if (show_sender and node.sender_label) else ""
+        if who:
+            line = f"{who}: {body}" if body else f"{who}:"
+        else:
+            line = body
+        if not line.strip():
+            continue
+        if node.depth > 0:
+            indent = "  " * min(node.depth, 4)
+            line = indent + line.replace("\n", "\n" + indent)
+        node_lines.append(line)
+
+    top_u16 = _html_plain_utf16_len(top)
+    bottom_u16 = _html_plain_utf16_len(bottom)
+    quote_budget = limit - top_u16 - bottom_u16 - 2
+
+    if not node_lines or quote_budget < 40:
+        return _fit_plain_fallback()
+
+    full_plain = "\n".join(node_lines)
+    if _utf16_len(full_plain) <= quote_budget:
+        quote_plain = full_plain
+    else:
+        shown: list[str] = []
+        used = 0
+        total = len(node_lines)
+        for idx, line in enumerate(node_lines):
+            rem_after = total - idx - 1
+            tail = f"…（其余 {rem_after} 条见归档）" if rem_after > 0 else ""
+            tail_cost = (1 + _utf16_len(tail)) if tail else 0
+            line_cost = _utf16_len(line) + (1 if shown else 0)
+            if used + line_cost + tail_cost <= quote_budget:
+                shown.append(line)
+                used += line_cost
+                continue
+            if not shown:
+                avail = quote_budget - tail_cost
+                if avail > 2:
+                    shown.append(_truncate_utf16(line, avail - 1) + "…")
+            break
+        remaining = total - len(shown)
+        if remaining > 0:
+            tail_all = f"…（其余 {remaining} 条见归档）"
+            if shown:
+                shown.append(tail_all)
+            elif _utf16_len(tail_all) <= quote_budget:
+                shown.append(tail_all)
+        quote_plain = "\n".join(shown)
+
+    if not quote_plain.strip():
+        return _fit_plain_fallback()
+    return f"{top}\n<blockquote expandable>{html_escape(quote_plain, quote=False)}</blockquote>\n{bottom}"
+
+
+def _archive_parts(message, show_sender: bool, max_text: int, *,
+                   group_label: str | None = None, tz_name: str | None = None,
+                   hashtag_sender: bool = False, hashtag_group: bool = False,
+                   id_prefix: str = "#", redact=None) -> list[str]:
+    """Split along code point boundaries within Telegram's UTF-16 budget.
+
+    Heading is human-first (`[11-30 08:59] #发送者 · 群名 · #短ID`) so both the
+    sender and the archive id are clickable Telegram hashtags.
+    """
+    heading = _archive_heading(
+        message, show_sender, group_label=group_label, tz_name=tz_name,
+        hashtag_sender=hashtag_sender, hashtag_group=hashtag_group,
+        id_prefix=id_prefix, redact=redact, html=False,
+    )
+    project = redact or (lambda text: text)
+    body = _sanitize_tg_forward_placeholder(project(message["body"] or "[空消息]"))
     # Reserve room for the heading and both part numbers before splitting.
-    heading_units = sum(1 + (ord(char) > 0xFFFF) for char in heading)
+    heading_units = _utf16_len(heading)
     number_units = 2 * len(str(len(body))) + len(" · /\n")
     cap = min(4096, max(200, max_text, heading_units + number_units + 2))
     budget = cap - heading_units - number_units
@@ -754,6 +989,7 @@ class Bridge:
             self.storage.configure_routes(cfg)
         self.session: aiohttp.ClientSession | None = None
         self.media_session: aiohttp.ClientSession | None = None
+        self.avatar_session: aiohttp.ClientSession | None = None
         self._fetch_ready = asyncio.Event()
         self._forward_ready = asyncio.Event()
         self._forward_sources = {}
@@ -832,28 +1068,148 @@ class Bridge:
         send_after = None
         priority = int(history)
         simulation = {"simulation_only": True} if self.cfg.dry_run or simulation_only else {}
-        if mirror:
+        expandable_forwards = [
+            (ordinal, token) for ordinal, token in forwards
+            if self.forward_settings["expand_forwards"] and token is not None
+        ]
+        # 仅对纯转发消息延迟锚点；若同条消息还带额外根正文/卡片，先发根文本锚以免丢正文
+        defer_forward = (
+            mirror and bool(expandable_forwards) and not originals
+            and not out.text.replace("[合并转发]", "").strip()
+        )
+        defer_media = False
+        if mirror and originals and not expandable_forwards:
+            # 即便剥离全部 [图片] 占位仍超 caption 预算时直接发文本锚，避免长文空等媒体抓取
             message = self.storage.get_message(row_id)
             redact = originals[0].redact if originals else None
-            parts = _archive_parts(message, route.show_sender, self.cfg.max_text,
-                                   group_label=(event.get("group_name") or None),
-                                   tz_name=self.cfg.display_timezone,
-                                   hashtag_sender=self.cfg.hashtag_sender,
-                                   hashtag_group=self.cfg.hashtag_group,
-                                   id_prefix=self.cfg.id_prefix, redact=redact)
-            projection = {"_text_projected": True} if redact is not None else {}
-            for index, text in enumerate(parts):
-                send_after = self.storage.enqueue(
-                    "send_part" if index else "send_anchor", {"text": text, **projection, **simulation},
-                    priority=priority, message_id=row_id, depends_on=send_after,
-                )
+            heading = _archive_heading(
+                message, route.show_sender,
+                group_label=(event.get("group_name") or None),
+                tz_name=self.cfg.display_timezone,
+                hashtag_sender=self.cfg.hashtag_sender,
+                hashtag_group=self.cfg.hashtag_group,
+                id_prefix=self.cfg.id_prefix,
+                redact=redact,
+            )
+            all_image_ordinals = {seg.ordinal for seg in originals if seg.kind == "image"}
+            min_body = _clean_caption_body(event, all_image_ordinals, message["body"])
+            if redact is not None:
+                min_body = redact(min_body)
+            caption_limit = min(TG_CAPTION_MAX, self.cfg.max_text)
+            sep = 1 if min_body else 0
+            body_budget = min(CAPTION_BODY_MAX, caption_limit - _utf16_len(heading) - sep)
+            defer_media = (
+                _utf16_len(min_body) <= body_budget
+                and _utf16_len(heading) + sep + _utf16_len(min_body) <= caption_limit
+            )
+        if mirror and not defer_forward and not defer_media:
+            message = self.storage.get_message(row_id)
+            redact = originals[0].redact if originals else None
+            send_after = self._enqueue_text_anchor(
+                message, route, priority=priority, simulation=simulation,
+                redact=redact, group_label=(event.get("group_name") or None),
+                mark_projected=(redact is not None),
+            )
+        primary_forward_job = None
+        first_expandable = expandable_forwards[0][0] if expandable_forwards else None
         for ordinal, token in forwards:
-            relations.add_forward(row_id, ordinal, token, self.forward_settings["expand_forwards"], priority, simulation)
+            is_primary = defer_forward and ordinal == first_expandable
+            dep = primary_forward_job if (defer_forward and not is_primary and token is not None) else None
+            job_id = relations.add_forward(
+                row_id, ordinal, token, self.forward_settings["expand_forwards"], priority, simulation,
+                defer_anchor=is_primary, depends_on=dep,
+            )
+            if is_primary:
+                primary_forward_job = job_id
         for segment in originals:
-            self._queue_qq_original(row_id, segment, send_after, priority, simulation)
+            self._queue_qq_original(row_id, segment, send_after, priority, simulation, defer_anchor=defer_media)
         return True
 
-    def _queue_qq_original(self, message_id, segment, parent, priority, simulation, *, forward_id=None, node_id=None):
+    def _enqueue_text_anchor(self, message, route: Route, *, priority: int, simulation: dict[str, Any],
+                             redact=None, group_label: str | None = None, mark_projected: bool = True) -> int:
+        assert self.storage is not None
+        if group_label is None:
+            raw_event = json_object(message["raw_json"]) or {}
+            group_label = raw_event.get("group_name") or None
+        parts = _archive_parts(
+            message, route.show_sender, self.cfg.max_text,
+            group_label=group_label,
+            tz_name=self.cfg.display_timezone,
+            hashtag_sender=self.cfg.hashtag_sender,
+            hashtag_group=self.cfg.hashtag_group,
+            id_prefix=self.cfg.id_prefix,
+            redact=redact,
+        )
+        projection = {"_text_projected": True} if mark_projected else {}
+        parent = None
+        for index, text in enumerate(parts):
+            parent = self.storage.enqueue(
+                "send_part" if index else "send_anchor",
+                {"text": text, **projection, **simulation},
+                priority=priority, message_id=message["id"], depends_on=parent,
+            )
+        assert parent is not None
+        return parent
+
+    def recover_orphaned_anchors(self) -> int:
+        """启动补偿扫描：为路由允许回传、无确认锚点且无进行中/已死亡任务的实时消息补建文本锚（幂等）。"""
+        store = self.storage
+        if store is None or store.restore_held or not self._outbox_ready:
+            return 0
+        active_route_ids = [
+            store.route_ids[group_id] for group_id in self._outbox_ready
+            if group_id in store.route_ids
+        ]
+        if not active_route_ids:
+            return 0
+        recovered = 0
+        woken: set[int] = set()
+        simulation = {"simulation_only": True} if self.cfg.dry_run else {}
+        with store.transaction():
+            orphans = store.db.execute("""
+                SELECT m.* FROM messages AS m
+                WHERE m.is_backfill = 0
+                  AND m.route_id IN (SELECT value FROM json_each(?))
+                  AND EXISTS (
+                      SELECT 1 FROM outbox AS o
+                      WHERE o.message_id = m.id
+                        AND o.kind IN ('fetch_qq_image', 'expand_qq_forward')
+                        AND json_valid(o.payload_json)
+                        AND json_type(o.payload_json, '$.defer_anchor') = 'true'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM msg_map AS mm
+                      WHERE mm.group_id = m.group_id AND mm.qq_message_id = m.qq_message_id
+                        AND mm.relation = 'anchor'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM outbox AS o
+                      WHERE o.message_id = m.id AND o.kind = 'send_anchor'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM outbox AS o
+                      WHERE o.message_id = m.id
+                        AND o.kind IN ('send_media', 'fetch_qq_image', 'expand_qq_forward')
+                        AND o.state IN ('pending', 'inflight')
+                  )
+                ORDER BY m.id
+            """, (json.dumps(active_route_ids),)).fetchall()
+            for message in orphans:
+                route = self.cfg.qq_routes.get(message["group_id"])
+                if route is None or not route.allows_qq_to_tg:
+                    continue
+                redact = qq_content.saved_media_redactor(store.db, message["id"])
+                self._enqueue_text_anchor(message, route, priority=0, simulation=simulation, redact=redact)
+                recovered += 1
+                woken.add(message["group_id"])
+        for group_id in woken:
+            self._outbox_ready[group_id].set()
+        if recovered:
+            LOG.warning("启动补偿扫描为 %s 条遗漏锚点的消息补建了文本 send_anchor", recovered)
+        return recovered
+
+    def _queue_qq_original(self, message_id, segment, parent, priority, simulation, *,
+                           forward_id=None, node_id=None, defer_anchor: bool = False):
         store = self.storage
         media_id = store.attach_media(
             message_id, kind=segment.kind, ordinal=segment.ordinal if forward_id is None else None,
@@ -861,6 +1217,8 @@ class Bridge:
             declared_mime=segment.declared_mime, name_checked=True,
         )
         payload = {"media_id": media_id, "send_after": parent, **simulation}
+        if defer_anchor:
+            payload["defer_anchor"] = True
         try:
             source = segment.source(self.cfg.media)
         except qq_media.MediaError as exc:
@@ -906,10 +1264,25 @@ class Bridge:
                 or message["group_id"] not in groups or token is None):
             with store.transaction():
                 if store.dead(task_id, "invalid_forward_job", owner=owner):
-                    store.set_outbox_payload(task_id, {})
+                    deferred_mark = {"defer_anchor": True} if (payload is not None and payload.get("defer_anchor") is True) else {}
+                    store.set_outbox_payload(task_id, deferred_mark)
                     store.db.execute("""
                         UPDATE qq_forwards SET state = 'failed', reason = 'invalid_forward_job' WHERE job_id = ?
                     """, (task_id,))
+                    if (payload is not None and payload.get("defer_anchor") is True
+                            and message is not None and saved_route is not None
+                            and saved_route["group_id"] in self._outbox_ready
+                            and not store.db.execute(
+                                "SELECT 1 FROM outbox WHERE message_id = ? AND kind = 'send_anchor' LIMIT 1",
+                                (message["id"],),
+                            ).fetchone()):
+                        route = self.cfg.qq_routes.get(saved_route["group_id"])
+                        if route is not None and route.allows_qq_to_tg:
+                            sim = {"simulation_only": True} if payload.get("simulation_only") is True else {}
+                            redact = qq_content.saved_media_redactor(store.db, message["id"])
+                            self._enqueue_text_anchor(message, route, priority=int(message["is_backfill"]),
+                                                      simulation=sim, redact=redact)
+                            self._outbox_ready[saved_route["group_id"]].set()
             return True
 
         group = message["group_id"]
@@ -919,23 +1292,123 @@ class Bridge:
             content = await qq_content.ForwardExpansion.fetch(self.onebot, group, token, self.forward_settings)
         else:
             content = qq_content.ForwardExpansion(reason="attempt_limit")
-        with store.transaction():
-            if content.retry and attempts < attempt_limit:
+
+        if content.retry and attempts < attempt_limit:
+            with store.transaction():
                 if store.retry(task_id, content.retry, self.clock(), attempt_limit - 1, owner=owner):
                     self._set_forward_result(forward, "pending", content.retry, content, attempts)
-                return True
+            return True
+
+        route = self.cfg.qq_routes[group]
+        display = self._build_forward_display(content, route)
+        priority = int(message["is_backfill"])
+        history_allowed = not priority or (route.backfill and self.cfg.archive["allow_backfill"])
+        will_mirror = bool(
+            content.nodes and content.state in ("expanded", "partial")
+            and history_allowed and route.allows_qq_to_tg
+            and message["route_id"] == store.route_ids[group]
+        )
+        defer_anchor = payload.get("defer_anchor") is True
+        has_media = any(node.originals for node in content.nodes)
+        card_artifact = None
+        if will_mirror and defer_anchor and has_media and store.root is not None:
+            # 在 SQLite 事务外抓取头像并渲染 660px 卡片 PNG，任何异常直接回退为折叠块 HTML 文本
+            try:
+                card_nodes = display["card_nodes"]
+                uins = [n.sender_id for n in card_nodes[:forward_card.MAX_NODES] if n.sender_id is not None]
+                avatars = await forward_card.fetch_avatars(
+                    self.avatar_session, uins, store.root / "cache" / "avatars",
+                )
+                spec = forward_card.CardSpec(
+                    nodes=tuple(card_nodes),
+                    total_count=len(card_nodes),
+                    partial_note=display["card_partial_note"],
+                )
+                png_bytes = await asyncio.to_thread(forward_card.render_card_png, spec, avatars)
+                card_artifact = await asyncio.to_thread(forward_card.save_card, store.root, png_bytes)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("合并转发卡片渲染失败（%s），回退折叠块文本", type(exc).__name__)
+                card_artifact = None
+
+        with store.transaction():
             done = (store.ack(task_id, owner=owner) if content.nodes or content.reason is None
                     else store.dead(task_id, content.reason, owner=owner))
             if not done:
                 return True
-            store.set_outbox_payload(task_id, {})
+            store.set_outbox_payload(task_id, {"defer_anchor": True} if defer_anchor else {})
             self._set_forward_result(forward, content.state, content.reason, content, attempts)
-            sources = self._store_forward_nodes(forward, content, message, payload)
+            sources = self._store_forward_nodes(forward, content, message, payload,
+                                                display=display, card_artifact=card_artifact)
         for job_id, source in sources.items():
             if len(self._forward_sources) < FORWARD_SOURCE_LIMIT:
                 self._forward_sources[job_id] = source
         self.wake_archive_workers(group)
         return True
+
+    def _build_forward_display(self, content: qq_content.ForwardExpansion, route: Route) -> dict[str, Any]:
+        bodies: list[str] = []
+        senders: list[str | None] = []
+        sender_ids: list[int | None] = []
+        depths: list[int] = []
+        child_counts = [0] * len(content.nodes)
+        for idx, node in enumerate(content.nodes):
+            depth = 0 if node.parent is None else depths[node.parent] + 1
+            depths.append(depth)
+            if node.parent is not None:
+                child_counts[node.parent] += 1
+            rendered = render_onebot_message(node.event, self.cfg, archive=True, route=route, ignore_bot_uin=False)
+            body = _truncate_node_text(rendered.text if rendered is not None else "")
+            sender_label = _forward_sender_label(node.event)
+            raw_uid = node.event.get("user_id")
+            sender_id = raw_uid if tg_egress.valid_int(raw_uid) else None
+            bodies.append(body)
+            senders.append(sender_label)
+            sender_ids.append(sender_id)
+
+        card_nodes: list[forward_card.CardNode] = []
+        for idx, (node, body, sender_label, sender_id, depth) in enumerate(
+            zip(content.nodes, bodies, senders, sender_ids, depths)
+        ):
+            raw_msg = node.event.get("message")
+            if isinstance(raw_msg, list):
+                nested_refs = sum(1 for seg in raw_msg if isinstance(seg, dict) and seg.get("type") == "forward")
+            else:
+                nested_refs = body.count("[合并转发]")
+            if nested_refs == 0:
+                unexpanded_nested = 0
+            elif child_counts[idx] == 0:
+                unexpanded_nested = nested_refs
+            elif node.reason is not None:
+                unexpanded_nested = max(0, nested_refs - 1)
+            else:
+                unexpanded_nested = 0
+            clean_body = body.replace("[合并转发]", "").strip()
+            if not clean_body and unexpanded_nested == 0 and child_counts[idx] > 0:
+                clean_body = (
+                    f"（以下 {child_counts[idx]} 条记录，部分未展开）"
+                    if node.reason is not None else f"（以下 {child_counts[idx]} 条记录）"
+                )
+            card_nodes.append(forward_card.CardNode(
+                sender_label=sender_label if route.show_sender else None,
+                sender_id=sender_id if route.show_sender else None,
+                body=clean_body,
+                depth=depth,
+                unexpanded_nested=unexpanded_nested,
+                has_media=bool(node.originals),
+            ))
+
+        total_originals = sum(len(node.originals) for node in content.nodes)
+        partial_reason = content.reason or ("media_limit" if total_originals > qq_content.MAX_FORWARD_MEDIA else None)
+        partial_notice = _forward_partial_notice(partial_reason, content) if partial_reason else ""
+        card_partial_note = _forward_card_partial_note(partial_reason, content) if partial_reason else ""
+        return {
+            "bodies": bodies,
+            "senders": senders,
+            "sender_ids": sender_ids,
+            "card_nodes": card_nodes,
+            "partial_notice": partial_notice,
+            "card_partial_note": card_partial_note,
+        }
 
     def _set_forward_result(self, forward, state, reason, content, attempts):
         self.storage.db.execute("""
@@ -944,39 +1417,95 @@ class Bridge:
                 verified_by = ? WHERE id = ?
         """, (state, reason, attempts, content.capability, content.capability, content.verified_by, forward["id"]))
 
-    def _store_forward_nodes(self, forward, content, message, payload):
+    def _store_forward_nodes(self, forward, content, message, payload, *, display=None, card_artifact=None):
         store = self.storage
         group, message_id = message["group_id"], message["id"]
         route = self.cfg.qq_routes[group]
         priority = int(message["is_backfill"])
-        simulation = {"simulation_only": payload.get("simulation_only") is True}
-        bodies: list[str] = []
-        senders: list[str | None] = []
-        rendered_lines: list[str] = []
-        depths: list[int] = []
-        for node in content.nodes:
-            depth = 0 if node.parent is None else depths[node.parent] + 1
-            depths.append(depth)
-            rendered = render_onebot_message(node.event, self.cfg, archive=True, route=route, ignore_bot_uin=False)
-            body = _truncate_node_text(rendered.text if rendered is not None else "")
-            sender_label = _forward_sender_label(node.event)
-            bodies.append(body)
-            senders.append(sender_label)
-            if route.show_sender and sender_label:
-                line = f"{sender_label}: {body}" if body else f"{sender_label}:"
-            else:
-                line = body
-            if depth:
-                indent = "  " * depth
-                line = indent + line.replace("\n", "\n" + indent)
-            rendered_lines.append(line)
-        total_originals = sum(len(node.originals) for node in content.nodes)
-        partial_reason = content.reason or ("media_limit" if total_originals > qq_content.MAX_FORWARD_MEDIA else None)
+        simulation = {"simulation_only": True} if payload.get("simulation_only") is True else {}
+        if display is None:
+            display = self._build_forward_display(content, route)
+        bodies = display["bodies"]
+        senders = display["senders"]
+        sender_ids = display["sender_ids"]
+        card_nodes = display["card_nodes"]
+        partial_notice = display["partial_notice"]
+
+        defer_anchor = payload.get("defer_anchor") is True
+        history_allowed = not priority or (route.backfill and self.cfg.archive["allow_backfill"])
+        will_mirror = bool(
+            content.nodes and content.state in ("expanded", "partial")
+            and history_allowed and route.allows_qq_to_tg
+            and message["route_id"] == store.route_ids[group]
+        )
+        raw_event = json_object(message["raw_json"]) or {}
+        group_label = raw_event.get("group_name") or None
+        redact = qq_content.saved_media_redactor(store.db, message_id)
+
+        existing_anchor = store.db.execute(
+            "SELECT id, state FROM outbox WHERE message_id = ? AND kind = 'send_anchor' ORDER BY id DESC LIMIT 1",
+            (message_id,),
+        ).fetchone()
+
         parent = None
-        history_allowed = not priority or route.backfill and self.cfg.archive["allow_backfill"]
-        if (content.nodes and content.state in ("expanded", "partial")
-                and history_allowed and route.allows_qq_to_tg and message["route_id"] == store.route_ids[group]):
-            parent = store.db.execute("""
+        if defer_anchor and existing_anchor is None:
+            if will_mirror:
+                fallback_html = _format_forward_html(
+                    message, card_nodes,
+                    show_sender=route.show_sender,
+                    group_label=group_label,
+                    tz_name=self.cfg.display_timezone,
+                    id_prefix=self.cfg.id_prefix,
+                    partial_note=partial_notice,
+                    max_utf16=min(self.cfg.max_text, 4096),
+                    is_caption=False,
+                    redact=redact,
+                )
+                if card_artifact is not None:
+                    caption_html = _format_forward_html(
+                        message, card_nodes,
+                        show_sender=route.show_sender,
+                        group_label=group_label,
+                        tz_name=self.cfg.display_timezone,
+                        id_prefix=self.cfg.id_prefix,
+                        partial_note=partial_notice,
+                        max_utf16=min(TG_CAPTION_MAX, self.cfg.max_text),
+                        is_caption=True,
+                        redact=redact,
+                    )
+                    anchor_payload = {
+                        "forward_card": {
+                            "relative_path": card_artifact.relative_path,
+                            "sha256": card_artifact.sha256,
+                            "bytes": card_artifact.bytes,
+                            "width": card_artifact.width,
+                            "height": card_artifact.height,
+                        },
+                        "caption": caption_html,
+                        "parse_mode": "HTML",
+                        "fallback_text": fallback_html,
+                        "fallback_parse_mode": "HTML",
+                        "forward_id": forward["id"],
+                        "_text_projected": True,
+                        **simulation,
+                    }
+                else:
+                    anchor_payload = {
+                        "text": fallback_html,
+                        "parse_mode": "HTML",
+                        "forward_id": forward["id"],
+                        "_text_projected": True,
+                        **simulation,
+                    }
+                parent = store.enqueue("send_anchor", anchor_payload, priority=priority, message_id=message_id)
+            elif route.allows_qq_to_tg and history_allowed:
+                # 展开失败/不支持或目标已变更时回退为普通文本锚，绝不静默丢消息
+                parent = self._enqueue_text_anchor(
+                    message, route, priority=priority, simulation=simulation,
+                    redact=redact, group_label=group_label,
+                )
+        elif will_mirror:
+            existing = store.db.execute("""
                 SELECT id, state FROM outbox WHERE message_id = ? AND route_id = ?
                 AND kind IN ('send_anchor', 'send_part')
                 AND CASE WHEN json_valid(payload_json) THEN
@@ -984,31 +1513,43 @@ class Bridge:
                     AND json_type(payload_json, '$.forward_summary') IS NULL END
                 ORDER BY id DESC LIMIT 1
             """, (message_id, message["route_id"])).fetchone()
-        if parent is not None and parent["state"] != "dead":
-            partial_notice = _forward_partial_notice(partial_reason, content) if partial_reason else ""
-            summary_text = _build_forward_summary(rendered_lines, message["archive_key"], self.cfg.max_text,
-                                                  partial_notice=partial_notice)
-            parent = store.enqueue("send_part", {"text": summary_text, "forward_summary": True,
-                                                "forward_id": forward["id"], **simulation},
-                                   priority=priority, message_id=message_id, depends_on=parent["id"])
-        else:
-            parent = None
+            if existing is not None and existing["state"] != "dead":
+                summary_html = _format_forward_html(
+                    message, card_nodes,
+                    show_sender=route.show_sender,
+                    group_label=group_label,
+                    tz_name=self.cfg.display_timezone,
+                    id_prefix=self.cfg.id_prefix,
+                    partial_note=partial_notice,
+                    max_utf16=min(self.cfg.max_text, 4096),
+                    is_caption=False,
+                    redact=redact,
+                )
+                parent = store.enqueue(
+                    "send_part",
+                    {"text": summary_html, "parse_mode": "HTML", "forward_summary": True,
+                     "forward_id": forward["id"], "_text_projected": True, **simulation},
+                    priority=priority, message_id=message_id, depends_on=existing["id"],
+                )
+
         summary = "\n".join(bodies)
         if summary:
             store.append_search_text(message_id, "合并转发 " + " ".join(summary.splitlines()))
         nodes, sources = [], {}
         budget = qq_content.MAX_FORWARD_MEDIA
-        for node, body, sender_label in zip(content.nodes, bodies, senders):
+        media_parent = parent if (will_mirror and parent is not None) else None
+        for node, body, sender_label, sender_id in zip(content.nodes, bodies, senders, sender_ids):
             originals = node.originals[:budget]
             reason = node.reason or ("media_limit" if len(originals) < len(node.originals) else None)
             parent_node = nodes[node.parent] if node.parent is not None else None
             node_id = store.relations.add_forward_node(
-                forward["id"], parent_node, body, _normalize(body), reason, sender_label=sender_label,
+                forward["id"], parent_node, body, _normalize(body), reason,
+                sender_label=sender_label, sender_id=sender_id,
             )
             nodes.append(node_id)
             budget -= len(originals)
             for segment in originals:
-                job_id, source = self._queue_qq_original(message_id, segment, parent, priority, simulation,
+                job_id, source = self._queue_qq_original(message_id, segment, media_parent, priority, simulation,
                                                          forward_id=forward["id"], node_id=node_id)
                 if source:
                     sources[job_id] = source
@@ -1031,8 +1572,11 @@ class Bridge:
         if media is None or media["state"] != "pending":
             with storage.transaction():
                 if storage.dead(task_id, "invalid_outbox_payload", owner=owner):
-                    storage.set_outbox_payload(task_id, {})
+                    deferred_mark = {"defer_anchor": True} if (payload is not None and payload.get("defer_anchor") is True) else {}
+                    storage.set_outbox_payload(task_id, deferred_mark)
                     storage.add_image_status(message_id, "媒体原件未保存 invalid_outbox_payload")
+                    if payload is not None:
+                        self._schedule_media_mirrors(job, payload)
             self._forward_sources.pop(task_id, None)
             LOG.warning("QQ 媒体抓取任务 %s 失败（invalid_outbox_payload）", task_id)
             return True
@@ -1099,7 +1643,10 @@ class Bridge:
             with storage.transaction():
                 if not storage.ack(task_id, owner=owner):
                     return True
-                storage.set_outbox_payload(task_id, {"media_id": media_id})
+                done_payload = {"media_id": media_id}
+                if payload.get("defer_anchor") is True:
+                    done_payload["defer_anchor"] = True
+                storage.set_outbox_payload(task_id, done_payload)
                 update(media_id, state="stored", **metadata)
                 storage.add_image_status(message_id, f"{label}原件已保存")
                 self._schedule_media_mirrors(job, payload)
@@ -1110,7 +1657,10 @@ class Bridge:
             if retryable and job["attempts"] <= self.cfg.outbox["max_retry"]:
                 storage.retry(task_id, error, now_ms(), self.cfg.outbox["max_retry"], owner=owner)
             elif storage.dead(task_id, error, owner=owner):
-                storage.set_outbox_payload(task_id, {"media_id": media_id})
+                dead_payload = {"media_id": media_id}
+                if payload.get("defer_anchor") is True:
+                    dead_payload["defer_anchor"] = True
+                storage.set_outbox_payload(task_id, dead_payload)
                 state = "skipped_too_large" if error == "oversize" else "failed"
                 update(media_id, state=state, reason=error)
                 storage.add_image_status(message_id, f"{label}原件未保存 {error}")
@@ -1123,10 +1673,12 @@ class Bridge:
     def _schedule_media_mirrors(self, job, payload):
         store = self.storage
         route = store.get_route(job["route_id"])
+        defer_anchor = payload.get("defer_anchor") is True
         parent = payload.get("send_after")
         forward_id = payload.get("forward_id")
         message_id, priority = job["message_id"], job["priority"]
-        if (parent is None or route is None or route["group_id"] not in self._outbox_ready
+        if (route is None or route["group_id"] not in self._outbox_ready
+                or (not defer_anchor and parent is None)
                 or store.db.execute("""
                     SELECT 1 FROM outbox WHERE message_id = ? AND kind = ?
                     AND state IN ('pending', 'inflight')
@@ -1134,39 +1686,125 @@ class Bridge:
                     LIMIT 1
                 """, (message_id, QQ_IMAGE_FETCH, forward_id)).fetchone()):
             return
-        simulation = {"simulation_only": payload.get("simulation_only", False)}
+        simulation = {"simulation_only": True} if payload.get("simulation_only") is True else {}
         if forward_id is not None:
             current = self.cfg.qq_routes[route["group_id"]]
             if (job["route_id"] != store.route_ids[route["group_id"]]
                     or (priority and not (current.backfill and self.cfg.archive["allow_backfill"]))):
                 return
             simulation["forward_id"] = forward_id
+            defer_anchor = False
+        if defer_anchor:
+            existing = store.db.execute(
+                "SELECT id FROM outbox WHERE message_id = ? AND kind = 'send_anchor' ORDER BY id DESC LIMIT 1",
+                (message_id,),
+            ).fetchone()
+            if existing is not None:
+                parent = existing["id"]
+                defer_anchor = False
+
+        redact = qq_content.saved_media_redactor(store.db, message_id)
         cap = tg_egress.album_cap(self.cfg, priority)
         methods = []
         notices = []
+        mirrored_ordinals: set[int] = set()
         for media in store.media_for_mirror(message_id, forward_id=forward_id):
-            label = qq_media.checked_name(media) or media["kind"]
             if media["state"] != "stored":
                 method = None
                 if media["kind"] != "image" and media["reason"]:
-                    notices.append(f"{label} · 原件未保存 {media['reason']}")
+                    if notice := _format_media_notice(media, redact=redact):
+                        notices.append(notice)
             else:
                 method = _media_method(media)
                 if method is None:
                     store.note_media_mirror(media, "tg_payload_limit")
-                    notices.append(f"{label} · 原件已保存，TG 未发送 tg_payload_limit")
+                    if notice := _format_media_notice(media, reason="tg_payload_limit", redact=redact):
+                        notices.append(notice)
             family = "visual" if method in ("photo", "video") else method
+            if family is not None:
+                mirrored_ordinals.add(media["ordinal"])
             methods.append((family, media["id"]))
 
+        batches: list[list[int]] = []
         for method, run in groupby(methods, key=lambda item: item[0]):
             if method is None:
                 continue
             ids = [media_id for _, media_id in run]
             for offset in range(0, len(ids), cap):
-                batch = ids[offset:offset + cap]
-                selection = tg_egress.media_selection(batch)
-                store.enqueue("send_media", selection | simulation, priority=priority, message_id=message_id,
-                              depends_on=parent)
+                batches.append(ids[offset:offset + cap])
+
+        if defer_anchor:
+            message = store.get_message(message_id)
+            if message is None:
+                return
+            current = self.cfg.qq_routes[route["group_id"]]
+            raw_event = json_object(message["raw_json"]) or {}
+            group_label = raw_event.get("group_name") or None
+            heading = _archive_heading(
+                message, current.show_sender,
+                group_label=group_label,
+                tz_name=self.cfg.display_timezone,
+                hashtag_sender=self.cfg.hashtag_sender,
+                hashtag_group=self.cfg.hashtag_group,
+                id_prefix=self.cfg.id_prefix,
+                redact=redact,
+            )
+            fallback_parts = _archive_parts(
+                message, current.show_sender, self.cfg.max_text,
+                group_label=group_label,
+                tz_name=self.cfg.display_timezone,
+                hashtag_sender=self.cfg.hashtag_sender,
+                hashtag_group=self.cfg.hashtag_group,
+                id_prefix=self.cfg.id_prefix,
+                redact=redact,
+            )
+            single_fallback_parts = _archive_parts(
+                message, current.show_sender, 4096,
+                group_label=group_label,
+                tz_name=self.cfg.display_timezone,
+                hashtag_sender=self.cfg.hashtag_sender,
+                hashtag_group=self.cfg.hashtag_group,
+                id_prefix=self.cfg.id_prefix,
+                redact=redact,
+            )
+            merged = False
+            if batches and len(single_fallback_parts) == 1:
+                cleaned_body = _clean_caption_body(raw_event, mirrored_ordinals, message["body"])
+                if redact is not None:
+                    cleaned_body = redact(cleaned_body)
+                notice_text = "\n".join(notices)
+                caption_limit = min(TG_CAPTION_MAX, self.cfg.max_text)
+                sep_newlines = int(bool(cleaned_body)) + int(bool(notice_text))
+                body_budget = min(CAPTION_BODY_MAX, caption_limit - _utf16_len(heading) - _utf16_len(notice_text) - sep_newlines)
+                caption_parts = [heading]
+                if cleaned_body:
+                    caption_parts.append(cleaned_body)
+                if notice_text:
+                    caption_parts.append(notice_text)
+                caption = "\n".join(caption_parts)
+                if _utf16_len(cleaned_body) <= body_budget and _utf16_len(caption) <= caption_limit:
+                    first_batch = batches.pop(0)
+                    anchor_payload = (
+                        tg_egress.media_selection(first_batch)
+                        | {"caption": caption, "fallback_text": single_fallback_parts[0], "_text_projected": True}
+                        | simulation
+                    )
+                    parent = store.enqueue("send_anchor", anchor_payload, priority=priority, message_id=message_id)
+                    notices = []
+                    merged = True
+            if not merged:
+                parent = None
+                for index, text in enumerate(fallback_parts):
+                    parent = store.enqueue(
+                        "send_part" if index else "send_anchor",
+                        {"text": text, "_text_projected": True, **simulation},
+                        priority=priority, message_id=message_id, depends_on=parent,
+                    )
+
+        for batch in batches:
+            selection = tg_egress.media_selection(batch)
+            store.enqueue("send_media", selection | simulation, priority=priority, message_id=message_id,
+                          depends_on=parent)
         if notices:
             summary, used = [], 0
             limit = min(1750, self.cfg.max_text // 2) - 32
@@ -1180,7 +1818,7 @@ class Bridge:
                     break
                 summary.append(line)
                 used += len(line) + 1
-            store.enqueue("send_part", {"text": "\n".join(summary), "media_summary": True, **simulation},
+            store.enqueue("send_part", {"text": "\n".join(summary), "media_summary": True, "_text_projected": True, **simulation},
                           priority=priority, message_id=message_id, depends_on=parent)
         self._outbox_ready[route["group_id"]].set()
 
@@ -1298,72 +1936,185 @@ class Bridge:
                 raise qq_media.MediaError("recall_deadline")
         originals = []
         method = "sendMessage"
-        if job["kind"] == "send_media":
-            ids = tg_egress.media_ids(payload)
-            if not ids:
-                raise qq_media.MediaError("legacy_original_missing")
-            fields = set()
-            for media_id in ids:
-                media = self.storage.get_media(media_id, job["message_id"])
-                if media is None or media["state"] != "stored" or not tg_egress.valid_int(media["bytes"], minimum=0):
-                    raise qq_media.MediaError("original_missing")
-                if forward_id is not None and self.storage.db.execute("""
-                    SELECT 1 FROM qq_forward_media WHERE forward_id = ? AND media_id = ?
-                """, (forward_id, media_id)).fetchone() is None:
-                    raise qq_media.MediaError("invalid_outbox_payload")
-                if media["kind"] not in qq_media.CAPTURE_KINDS:
-                    raise qq_media.MediaError("mirror_unsupported")
-                field = _media_method(media)
-                if field is None:
-                    raise qq_media.MediaError("tg_payload_limit")
-                if field == "photo" and len(ids) == 1 and self.storage.egress.used_action(job["id"], "fallback"):
-                    field = "document"
-                fields.add("visual" if field in ("photo", "video") else field)
-                mime = media["mime"]
-                extension = qq_media.IMAGE_EXTENSIONS.get(mime) if media["kind"] == "image" else None
-                name = qq_media.checked_name(media) or (
-                    f"image.{extension}" if extension else "video.mp4" if field == "video" else "original.bin")
-                mime = mime if extension or field == "video" else "application/octet-stream"
-                originals.append({k: media[k] for k in ("sha256", "relative_path", "bytes")} |
-                                 {"field": field, "name": name, "mime": mime})
-            if len(fields) != 1:
+        album_caption = None
+        album_parse_mode = None
+        fallback_count = self.storage.egress.action_count(job["id"], "fallback")
+        fallback_used = fallback_count > 0
+        fallback_reason = self.storage.egress.last_action_reason(job["id"], "fallback") if fallback_used else None
+
+        def _prepare_text_field(raw_text, parse_mode, *, limit_u16: int, is_summary: bool = False):
+            if parse_mode not in (None, "HTML"):
                 raise qq_media.MediaError("invalid_outbox_payload")
-            method = "sendMediaGroup" if len(ids) > 1 else "send" + field.title()
-        else:
-            text = payload.get("text")
+            text = raw_text
             if isinstance(text, str) and (redact := qq_content.saved_media_redactor(self.storage.db, message["id"])):
-                summary = payload.get("media_summary") is True or payload.get("forward_summary") is True
                 projected = payload.get("_text_projected") is True
                 exact_body = job["kind"] == "send_anchor" and text == message["body"]
                 # Split text needs proof of projection while the alias was intact.
                 if (redact.legacy_risk and job["kind"] in ("send_anchor", "send_part")
-                        and (summary or not (projected or exact_body))):
+                        and (is_summary or not (projected or exact_body))):
                     text = "[媒体] 详情见归档"
+                    parse_mode = None
                 else:
-                    text = redact(text)
+                    text = _redact_html_text(text, redact) if parse_mode == "HTML" else redact(text)
             try:
-                valid = isinstance(text, str) and 0 < len(text.encode("utf-16-le")) <= 8192
+                if not isinstance(text, str):
+                    valid = False
+                else:
+                    text.encode("utf-16-le")
+                    units = _html_plain_utf16_len(text) if parse_mode == "HTML" else _utf16_len(text)
+                    valid = 0 < units <= limit_u16
             except UnicodeError:
                 valid = False
             if not valid:
                 raise qq_media.MediaError("invalid_outbox_payload")
+            return text, parse_mode
+
+        is_card_anchor = job["kind"] == "send_anchor" and "forward_card" in payload
+        anchor_media_ids = tg_egress.media_ids(payload) if job["kind"] == "send_anchor" and not is_card_anchor else []
+
+        if is_card_anchor:
+            if fallback_used:
+                # 卡片缺失/损坏或 sendPhoto 400/413 单次降级为折叠块 HTML 文本
+                text, parse_mode = _prepare_text_field(
+                    payload.get("fallback_text"), payload.get("fallback_parse_mode", "HTML"), limit_u16=4096,
+                )
+                params["text"] = text
+                if parse_mode:
+                    params["parse_mode"] = parse_mode
+            else:
+                card = payload.get("forward_card")
+                digest = card.get("sha256") if isinstance(card, dict) else None
+                size = card.get("bytes") if isinstance(card, dict) else None
+                relative = card.get("relative_path") if isinstance(card, dict) else None
+                if (not isinstance(digest, str) or not forward_card._DIGEST.fullmatch(digest)
+                        or not tg_egress.valid_int(size) or size > TG_PHOTO_MAX
+                        or relative != f"cards/{digest}.png"):
+                    raise qq_media.MediaError("original_missing")
+                originals.append({
+                    "source": "card", "sha256": digest, "relative_path": relative, "bytes": size,
+                    "field": "photo", "name": "chat_record.png", "mime": "image/png",
+                })
+                method = "sendPhoto"
+                if payload.get("caption") is not None:
+                    caption, parse_mode = _prepare_text_field(
+                        payload.get("caption"), payload.get("parse_mode"), limit_u16=TG_CAPTION_MAX,
+                    )
+                    params["caption"] = caption
+                    if parse_mode:
+                        params["parse_mode"] = parse_mode
+        elif job["kind"] == "send_media" or anchor_media_ids:
+            degrade_to_text = False
+            if job["kind"] == "send_anchor" and fallback_used:
+                if (fallback_reason in tg_egress.LOCAL_ERRORS
+                        or fallback_count >= 2
+                        or len(anchor_media_ids) != 1):
+                    degrade_to_text = True
+                else:
+                    single_media = self.storage.get_media(anchor_media_ids[0], job["message_id"])
+                    if (single_media is None or single_media["state"] != "stored"
+                            or not tg_egress.valid_int(single_media["bytes"], minimum=0)
+                            or single_media["kind"] not in qq_media.CAPTURE_KINDS
+                            or _media_method(single_media) != "photo"):
+                        degrade_to_text = True
+            if degrade_to_text:
+                # 媒体锚遇原件缺失/损坏/超限或 TG 400/413（相册/非 photo/二次降级）时降级纯文本锚，绝不丢消息
+                if fallback_reason in tg_egress.LOCAL_ERRORS:
+                    notice = "附件过大，仅本地存档" if fallback_reason == "tg_payload_limit" else "附件未存档"
+                elif fallback_reason == "telegram_http_413":
+                    notice = "附件过大，仅本地存档"
+                else:
+                    notice = ""
+                fallback_raw = payload.get("fallback_text")
+                if not isinstance(fallback_raw, str) or not fallback_raw:
+                    raw_event = json_object(message["raw_json"]) or {}
+                    redact = qq_content.saved_media_redactor(self.storage.db, message["id"])
+                    current = self.cfg.qq_routes.get(message["group_id"])
+                    show_sender = current.show_sender if current is not None else self.cfg.show_sender
+                    fallback_raw = _archive_parts(
+                        message, show_sender, 4096,
+                        group_label=(raw_event.get("group_name") or None),
+                        tz_name=self.cfg.display_timezone,
+                        hashtag_sender=self.cfg.hashtag_sender,
+                        hashtag_group=self.cfg.hashtag_group,
+                        id_prefix=self.cfg.id_prefix,
+                        redact=redact,
+                    )[0]
+                if notice and notice not in fallback_raw and _utf16_len(f"{fallback_raw}\n{notice}") <= 4096:
+                    fallback_raw = f"{fallback_raw}\n{notice}"
+                text, parse_mode = _prepare_text_field(fallback_raw, None, limit_u16=4096)
+                params["text"] = text
+            else:
+                ids = tg_egress.media_ids(payload)
+                if not ids:
+                    raise qq_media.MediaError("legacy_original_missing")
+                fields = set()
+                for media_id in ids:
+                    media = self.storage.get_media(media_id, job["message_id"])
+                    if media is None or media["state"] != "stored" or not tg_egress.valid_int(media["bytes"], minimum=0):
+                        raise qq_media.MediaError("original_missing")
+                    if forward_id is not None and self.storage.db.execute("""
+                        SELECT 1 FROM qq_forward_media WHERE forward_id = ? AND media_id = ?
+                    """, (forward_id, media_id)).fetchone() is None:
+                        raise qq_media.MediaError("invalid_outbox_payload")
+                    if media["kind"] not in qq_media.CAPTURE_KINDS:
+                        raise qq_media.MediaError("mirror_unsupported")
+                    field = _media_method(media)
+                    if field is None:
+                        raise qq_media.MediaError("tg_payload_limit")
+                    if field == "photo" and len(ids) == 1 and fallback_used:
+                        field = "document"
+                    fields.add("visual" if field in ("photo", "video") else field)
+                    mime = media["mime"]
+                    extension = qq_media.IMAGE_EXTENSIONS.get(mime) if media["kind"] == "image" else None
+                    name = qq_media.checked_name(media) or (
+                        f"image.{extension}" if extension else "video.mp4" if field == "video" else "original.bin")
+                    mime = mime if extension or field == "video" else "application/octet-stream"
+                    originals.append({k: media[k] for k in ("sha256", "relative_path", "bytes")} |
+                                     {"source": "media", "field": field, "name": name, "mime": mime})
+                if len(fields) != 1:
+                    raise qq_media.MediaError("invalid_outbox_payload")
+                method = "sendMediaGroup" if len(ids) > 1 else "send" + field.title()
+                if payload.get("caption") is not None:
+                    caption, parse_mode = _prepare_text_field(
+                        payload.get("caption"), payload.get("parse_mode"), limit_u16=TG_CAPTION_MAX,
+                    )
+                    if method == "sendMediaGroup":
+                        album_caption = caption
+                        album_parse_mode = parse_mode
+                    else:
+                        params["caption"] = caption
+                        if parse_mode:
+                            params["parse_mode"] = parse_mode
+        else:
+            is_summary = payload.get("media_summary") is True or payload.get("forward_summary") is True
+            text, parse_mode = _prepare_text_field(
+                payload.get("text"), payload.get("parse_mode"), limit_u16=4096, is_summary=is_summary,
+            )
             params["text"] = text
+            if parse_mode:
+                params["parse_mode"] = parse_mode
+
         target = params["chat_id"], topic
         relations = self.storage.relations
-        if not simulated and (recall or originals or payload.get("media_summary") is True
-                              or payload.get("forward_summary") is True):
-            anchor = relations.confirmed_anchor(message["group_id"], message["qq_message_id"], target)
-            if anchor is None:
-                raise qq_media.MediaError("anchor_missing")
-            params["reply_parameters"] = {"message_id": anchor["tg_message_id"]}
-        elif not simulated and job["kind"] == "send_anchor":
+        if not simulated and job["kind"] == "send_anchor":
+            # send_anchor 无论是否携带媒体或卡片，只查 qq_replies 挂原生回复，绝不对自身查 confirmed_anchor
             reply = self.storage.db.execute("SELECT target_qq_id FROM qq_replies WHERE message_id = ?",
                                             (message["id"],)).fetchone()
             if (reply is not None and reply["target_qq_id"] is not None
                     and (anchor := relations.confirmed_anchor(message["group_id"], reply["target_qq_id"], target))):
                 params["reply_parameters"] = {"message_id": anchor["tg_message_id"], "allow_sending_without_reply": True}
+        elif not simulated and (recall or originals or payload.get("media_summary") is True
+                                or payload.get("forward_summary") is True):
+            anchor = relations.confirmed_anchor(message["group_id"], message["qq_message_id"], target)
+            if anchor is None:
+                raise qq_media.MediaError("anchor_missing")
+            params["reply_parameters"] = {"message_id": anchor["tg_message_id"]}
         spec = {"id": job["id"], "lease": job["owner"], "simulated": simulated, "params": params,
                 "media": originals, "method": method}
+        if album_caption is not None:
+            spec["album_caption"] = album_caption
+            if album_parse_mode:
+                spec["album_parse_mode"] = album_parse_mode
         if recall:
             spec["recall"] = True
         return spec
@@ -1381,12 +2132,18 @@ class Bridge:
                 async with contextlib.AsyncExitStack() as stack:
                     uploads, items = [], []
                     for index, original in enumerate(media):
-                        file = await stack.enter_async_context(qq_media.open_original(root, original))
+                        opener = forward_card.open_card if original.get("source") == "card" else qq_media.open_original
+                        file = await stack.enter_async_context(opener(root, original))
                         field = original["field"]
                         key = f"item{index}" if album else field
                         uploads.append((key, file, original["name"], original["mime"]))
                         if album:
-                            items.append({"type": field, "media": f"attach://{key}"})
+                            item = {"type": field, "media": f"attach://{key}"}
+                            if index == 0 and spec.get("album_caption"):
+                                item["caption"] = spec["album_caption"]
+                                if spec.get("album_parse_mode"):
+                                    item["parse_mode"] = spec["album_parse_mode"]
+                            items.append(item)
                     if not await start():
                         return None
                     if album:
@@ -1469,10 +2226,15 @@ class Bridge:
 
         def record_mapping():
             message = self.storage.get_message(job["message_id"])
-            for message_id in ids:
+            for index, message_id in enumerate(ids):
+                relation = (
+                    ("anchor" if index == 0 else "media")
+                    if job["kind"] == "send_anchor"
+                    else tg_egress.RELATIONS[job["kind"]]
+                )
                 self.storage.set_msg_map(message["group_id"], message["qq_message_id"], spec["params"]["chat_id"],
                                          message_id, result["topic"],
-                                         relation=tg_egress.RELATIONS[job["kind"]], outbox_id=job["id"])
+                                         relation=relation, outbox_id=job["id"])
             if job["kind"] == "send_anchor":
                 relations = self.storage.relations
                 group = message["group_id"]
@@ -1563,8 +2325,10 @@ class Bridge:
                 self.onebot = OneBot(self.cfg, session)
                 self.tg = Telegram(self.cfg, session)
                 if self.cfg.qq_routes:
+                    self.recover_orphaned_anchors()
                     self.media_session = await stack.enter_async_context(qq_media.image_session(
                         self.cfg.media["trusted_origins"], timeout_seconds=self.cfg.media["download_timeout_seconds"]))
+                    self.avatar_session = await stack.enter_async_context(forward_card.avatar_session())
                     tasks.append(asyncio.create_task(self.onebot.run(self.on_onebot_event)))
                     tasks.append(asyncio.create_task(self._work_outbox(
                         self._fetch_ready, self._fetch_next, kinds=(QQ_IMAGE_FETCH,),

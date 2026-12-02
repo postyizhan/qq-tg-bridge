@@ -120,7 +120,12 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
                 db.execute("UPDATE media SET original_name = 'changed'")
             await self.send(runtime)
             self.assertEqual([method for method, _ in runtime.tg.session.calls],
-                             ["sendMessage", "sendMediaGroup", "sendVideo", "sendMessage"])
+                             ["sendMediaGroup", "sendVideo", "sendMessage"])
+            first_items = json.loads(runtime.tg.session.calls[0][1]["media"])
+            self.assertIn("caption [媒体]", first_items[0]["caption"])
+            self.assertNotIn("caption", first_items[1])
+            self.assertEqual(json.loads(runtime.tg.session.calls[1][1]["data"]["reply_parameters"]),
+                             {"message_id": 100})
 
     async def test_album_bounds_budget_and_anchor_in_frozen_history_topic(self):
         with closing(bridge.Storage.open(self.root)) as store:
@@ -130,20 +135,23 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
                 runtime.archive_qq_message(event, runtime.cfg.qq_routes[101], mirror=True, history=True)
             await self.fetch(runtime)
             self.assertTrue(await runtime._send_next())
-            self.assertEqual([method for method, _ in runtime.tg.session.calls], ["sendMessage"])
-            runtime.clock = lambda: bridge.now_ms() + 1001
-            self.assertTrue(await runtime._send_next())
+            self.assertEqual([method for method, _ in runtime.tg.session.calls], ["sendMediaGroup"])
             _, fields = runtime.tg.session.calls[-1]
             media = json.loads(fields["media"])
             self.assertEqual(len(media), 10)
+            self.assertTrue(media[0]["caption"].startswith("[历史] "))
+            self.assertTrue(all("caption" not in item for item in media[1:]))
             self.assertEqual(fields["message_thread_id"], b"29")
-            self.assertEqual(json.loads(fields["reply_parameters"]), {"message_id": 1})
+            self.assertNotIn("reply_parameters", fields)
             self.assertEqual([fields[item["media"].removeprefix("attach://")] for item in media], [BODY] * 10)
-            runtime.clock = lambda: bridge.now_ms() + 2002
+            runtime.clock = lambda: bridge.now_ms() + 1001
             await self.send(runtime)
             self.assertEqual(runtime.tg.session.calls[-1][0], "sendDocument")
-            self.assertEqual(store.db.execute("SELECT sum(units) FROM tg_egress_spend").fetchone()[0], 12)
-            self.assertEqual(store.db.execute("SELECT count(*) FROM msg_map WHERE relation='media'").fetchone()[0], 11)
+            self.assertEqual(json.loads(runtime.tg.session.calls[-1][1]["data"]["reply_parameters"]),
+                             {"message_id": 100})
+            self.assertEqual(store.db.execute("SELECT sum(units) FROM tg_egress_spend").fetchone()[0], 11)
+            self.assertEqual(store.db.execute("SELECT count(*) FROM msg_map WHERE relation='anchor'").fetchone()[0], 1)
+            self.assertEqual(store.db.execute("SELECT count(*) FROM msg_map WHERE relation='media'").fetchone()[0], 10)
 
     async def test_uncertain_album_preserves_originals_and_records_no_partial_mapping(self):
         tg = AlbumTelegram()
@@ -155,8 +163,7 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
             await self.fetch(runtime)
             await self.send(runtime)
             self.assertEqual(store.db.execute("SELECT count(*) FROM media WHERE state='stored'").fetchone()[0], 2)
-            self.assertEqual(store.db.execute("SELECT relation FROM msg_map").fetchall()[0][0], "anchor")
-            self.assertEqual(store.db.execute("SELECT count(*) FROM msg_map").fetchone()[0], 1)
+            self.assertEqual(store.db.execute("SELECT count(*) FROM msg_map").fetchone()[0], 0)
             self.assertEqual(store.db.execute("SELECT action, reason FROM tg_egress_events").fetchone()[:],
                              ("unknown", "invalid_tg_response"))
 
@@ -170,7 +177,7 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
                 [segment("file", f"{i}.bin", url=ORIGIN + f"/{i}") for i in range(2)], group=101))
             await self.fetch(runtime)
             await self.send(runtime)
-            self.assertIsNone(store.msg_map_by_tg(-201, 200))
+            self.assertIsNone(store.msg_map_by_tg(-201, 100))
             self.assertEqual(store.msg_map_by_tg(-201, 90)["qq_message_id"], 55)
             self.assertEqual(store.db.execute("SELECT action, reason FROM tg_egress_events").fetchone()[:],
                              ("unknown", "tg_mapping_conflict"))
@@ -187,10 +194,8 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
                 await runtime.on_onebot_event(qq_event(
                     [segment("file", f"{i}.bin", url=ORIGIN + f"/{i}") for i in range(2)], group=group))
             await self.fetch(runtime)
-            await self.send(runtime)
-            self.assertEqual([method for method, _ in runtime.tg.session.calls], ["sendMessage"] * 2)
-            now += 60_001
-            bot_id = store.egress.bot()
+            bot_id = 100091
+            self.assertTrue(store.egress.bind(bot_id, 0))
             job, spec = runtime._claim_tg_job((101,), bot_id)
             self.assertEqual(store.egress.held(job)["units"], 2)
             self.assertIsNone(runtime._claim_tg_job((102,), bot_id))
@@ -204,8 +209,9 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
             now += 60_001
             await self.send(runtime)
             fields = runtime.tg.session.calls[-1][1]
-            self.assertEqual((fields["message_thread_id"], json.loads(fields["reply_parameters"])),
-                             (b"18", {"message_id": 2}))
+            self.assertEqual(fields["message_thread_id"], b"18")
+            self.assertNotIn("reply_parameters", fields)
+            self.assertIn("caption", json.loads(fields["media"])[0])
 
     async def test_event_paths_are_blocked_and_helper_paths_are_pinned_to_export_root(self):
         export = self.root / "export"
@@ -335,10 +341,10 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
             runtime = self.runtime(store, [Response(status=410), Response(MP4), Response(BODY)], tg=tg,
                                    media={"max_store_bytes": 100, "max_store_video_bytes": len(MP4) - 1})
             await runtime.on_onebot_event(event)
-            self.assertTrue(await runtime._send_next())
             self.assertIn("fixture anchor text", store.message_by_qq(101, 1)["body"])
             with patch.object(bridge, "TG_DOCUMENT_MAX", len(BODY) - 1):
                 await self.fetch(runtime)
+            self.assertTrue(await runtime._send_next())
             self.assertEqual(len(tg.calls), 1)
             for phrase in ("expired.bin原件未保存 source_unavailable", "exceeds-video.mp4原件未保存 oversize",
                            "archive-only.bin原件已保存", "TG archive-only.bin未发送 tg_payload_limit",
@@ -354,6 +360,10 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((summary["chat_id"], summary["message_thread_id"]), (-201, 12))
             self.assertEqual(summary["reply_parameters"], {"message_id": 2})
             self.assertEqual(summary["text"].count("archive-only.bin"), 1)
+            self.assertIn("附件过大，仅本地存档", summary["text"])
+            self.assertIn("附件未存档", summary["text"])
+            for internal_code in ("source_unavailable", "oversize", "tg_payload_limit", "missing_locator"):
+                self.assertNotIn(internal_code, summary["text"])
             saved = store.db.execute("SELECT * FROM media WHERE original_name='archive-only.bin'").fetchone()
             self.assertEqual((saved["state"], saved["mirror_reason"]), ("stored", "tg_payload_limit"))
             self.assertEqual((self.root / saved["relative_path"]).read_bytes(), BODY)
@@ -428,3 +438,37 @@ class TestQQOriginals(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list((self.root / "incoming").iterdir()), [])
             self.assertEqual([row[0] for row in store.db.execute("SELECT reason FROM media ORDER BY ordinal, id")],
                              ["source_transport_error", "disk_limit"])
+
+    async def test_error_codes_hidden_from_tg_but_retained_in_search_and_query(self):
+        event = qq_event([
+            {"type": "text", "data": {"text": "含多种附件"}},
+            segment("file", "unsupported.pdf", file_id="ref-1"),
+            segment("file", "blocked.zip", url="https://127.0.0.1/bad"),
+            segment("file", "big.bin", url=ORIGIN + "/big"),
+            segment("image", None, url=LOCATOR),
+        ], group=101, msg_id=88)
+        with closing(bridge.Storage.open(self.root)) as store:
+            runtime = self.runtime(store, [Response(BODY), Response(PNG)],
+                                   media={"max_store_bytes": max(len(BODY), len(PNG))})
+            with patch.object(bridge, "TG_DOCUMENT_MAX", len(BODY) - 1):
+                await runtime.on_onebot_event(event)
+                await self.fetch(runtime)
+            await self.send(runtime)
+            # 1 张有效图片 + 失败附件提示合并为单条 sendPhoto caption，无内部错误码
+            self.assertEqual([m for m, _ in runtime.tg.session.calls], ["sendPhoto"])
+            caption = runtime.tg.session.calls[0][1]["data"]["caption"].decode("utf-8")
+            self.assertIn("unsupported.pdf · 附件未存档", caption)
+            self.assertIn("blocked.zip · 附件未存档", caption)
+            self.assertIn("big.bin · 附件过大，仅本地存档", caption)
+            for code in ("unsupported_source", "blocked_locator", "tg_payload_limit", "original_missing"):
+                self.assertNotIn(code, caption)
+            # 本地检索与只读查询仍完整保留内部码
+            for code in ("unsupported_source", "blocked_locator", "tg_payload_limit"):
+                self.assertEqual(len(store.search(code)), 1)
+            reader = Archive(self.root)
+            detail, _ = reader._run({"version": 1, "op": "get", "qq_group_id": "101", "qq_message_id": "88"},
+                                    os.geteuid())
+            reasons = {item["original_name"]: (item["reason"], item["mirror_reason"]) for item in detail["message"]["media"]}
+            self.assertEqual(reasons["unsupported.pdf"], ("unsupported_source", None))
+            self.assertEqual(reasons["blocked.zip"], ("blocked_locator", None))
+            self.assertEqual(reasons["big.bin"], (None, "tg_payload_limit"))

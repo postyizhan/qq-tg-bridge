@@ -366,6 +366,7 @@ class Storage:
             return
         route_ids = {}
         mirror_groups = []
+        route_by_group = {}
         with self.transaction():
             for route in routes:
                 if not route.enabled:
@@ -374,6 +375,7 @@ class Storage:
                     ("live", route.tg_topic_live), ("history", route.tg_topic_history),
                 ) if topic}
                 route_ids[route.qq_group_id] = self.set_route(route.qq_group_id, route.tg_chat_id, target_kind, topics)
+                route_by_group[route.qq_group_id] = route
                 if route.allows_qq_to_tg:
                     mirror_groups.append(route.qq_group_id)
             if not self.restore_held:
@@ -388,13 +390,81 @@ class Storage:
                     UPDATE outbox SET state = 'dead', owner = NULL, last_error = 'mirror_disabled'
                     WHERE state = 'pending' AND kind IN {SEND_KINDS} AND {revoked}
                 """, (groups,))
+                # 撤回镜像权时为延迟锚点记一条 mirror_disabled 墓碑，防止后续重开或启动补偿误复活
+                revoked_deferred = self.db.execute(f"""
+                    SELECT DISTINCT job.message_id, job.priority, job.route_id
+                    FROM outbox AS job
+                    WHERE job.state IN ('pending', 'done', 'dead')
+                    AND job.kind IN ('fetch_qq_image', 'expand_qq_forward')
+                    AND {revoked}
+                    AND CASE WHEN json_valid(job.payload_json)
+                        THEN json_type(job.payload_json, '$.defer_anchor') = 'true' END
+                    AND NOT EXISTS (
+                        SELECT 1 FROM outbox AS a WHERE a.message_id = job.message_id AND a.kind = 'send_anchor'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM msg_map AS mm JOIN messages AS m ON m.id = job.message_id
+                        WHERE mm.group_id = m.group_id AND mm.qq_message_id = m.qq_message_id
+                          AND mm.relation = 'anchor'
+                    )
+                """, (groups,)).fetchall()
+                for row in revoked_deferred:
+                    self.db.execute("""
+                        INSERT INTO outbox(kind, payload_json, message_id, priority, state, last_error,
+                                           created_at, route_id)
+                        VALUES ('send_anchor', '{}', ?, ?, 'dead', 'mirror_disabled', ?, ?)
+                    """, (row["message_id"], row["priority"], now_ms(), row["route_id"]))
                 self.db.execute(f"""
-                    UPDATE outbox SET payload_json = json_remove(payload_json, '$.send_after')
-                    WHERE state = 'pending' AND kind = 'fetch_qq_image' AND {revoked}
-                    AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.send_after') IS NOT NULL END
+                    UPDATE outbox SET payload_json = json_remove(payload_json, '$.send_after', '$.defer_anchor')
+                    WHERE state = 'pending' AND kind IN ('fetch_qq_image', 'expand_qq_forward') AND {revoked}
+                    AND CASE WHEN json_valid(payload_json) THEN
+                        json_extract(payload_json, '$.send_after') IS NOT NULL
+                        OR json_extract(payload_json, '$.defer_anchor') IS NOT NULL END
                 """, (groups,))
-                self.relations.configure_forwards(route_ids, _setting(archive, "expand_forwards", False))
+                disabled_deferred = self.relations.configure_forwards(
+                    route_ids, _setting(archive, "expand_forwards", False),
+                )
+                if disabled_deferred:
+                    self._enqueue_deferred_fallback_anchors(disabled_deferred, mirror_groups, route_by_group, config)
         self.route_ids = route_ids
+
+    def _enqueue_deferred_fallback_anchors(self, deferred_rows, mirror_groups, route_by_group, config) -> None:
+        from bridge import _archive_parts
+        import qq_content
+
+        mirror_set = set(mirror_groups)
+        for row in deferred_rows:
+            group_id = row["group_id"]
+            message_id = row["message_id"]
+            if group_id not in mirror_set:
+                continue
+            if self.db.execute(
+                "SELECT 1 FROM outbox WHERE message_id = ? AND kind = 'send_anchor' LIMIT 1", (message_id,)
+            ).fetchone():
+                continue
+            message = self.get_message(message_id)
+            route = route_by_group.get(group_id)
+            if message is None or route is None:
+                continue
+            raw_event = json_object(message["raw_json"]) or {}
+            redact = qq_content.saved_media_redactor(self.db, message_id)
+            parts = _archive_parts(
+                message, route.show_sender, _setting(config, "max_text", 3500),
+                group_label=(raw_event.get("group_name") or None),
+                tz_name=_setting(config, "display_timezone", "Asia/Shanghai"),
+                hashtag_sender=_setting(config, "hashtag_sender", False),
+                hashtag_group=_setting(config, "hashtag_group", False),
+                id_prefix=_setting(config, "id_prefix", "#"),
+                redact=redact,
+            )
+            simulation = {"simulation_only": True} if row["simulation_only"] else {}
+            parent = None
+            for index, text in enumerate(parts):
+                parent = self.enqueue(
+                    "send_part" if index else "send_anchor",
+                    {"text": text, "_text_projected": True, **simulation},
+                    priority=row["priority"], message_id=message_id, depends_on=parent,
+                )
 
     def set_route(self, group_id: int, tg_chat_id: int, target_kind: str = "",
                   topic_map: Mapping[str, int] | None = None) -> int:
@@ -533,7 +603,7 @@ class Storage:
                         CASE WHEN json_type(job.payload_json, '$.media_ids') = 'array'
                             THEN json_extract(job.payload_json, '$.media_ids')
                             ELSE json_array(json_extract(job.payload_json, '$.media_id')) END END
-                ) AS item WHERE job.kind = 'send_media' AND job.message_id = ? AND item.type = 'integer'
+                ) AS item WHERE job.kind IN ('send_media', 'send_anchor') AND job.message_id = ? AND item.type = 'integer'
             ) ORDER BY ordinal
         """, (message_id, forward_id, message_id))
 

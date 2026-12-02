@@ -6,17 +6,20 @@ import hashlib
 import json
 import os
 import sqlite3
+import struct
 import sys
 import tempfile
 import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from aiohttp import WSMsgType, web
 
 import delivery_ipc
+import forward_card
 from bridge import Bridge, Config, Route
 from storage import Storage, now_ms
 from test_bridge import qq_event
@@ -99,6 +102,17 @@ class SplitBridgeTest(unittest.IsolatedAsyncioTestCase):
             return web.Response(status=302, headers={"Location": "http://127.0.0.1:1/unused"})
         if self.hold_first_send and message_id == 1:
             await self.release_tg.wait()
+        if method == "sendMediaGroup":
+            items = json.loads(body["media"])
+            base = sum(len(json.loads(req[1]["media"])) if req[0] == "sendMediaGroup" else 1
+                       for req in self.tg_requests[:-1]) + 1
+            chat_id = int(body["chat_id"])
+            topic = int(body["message_thread_id"]) if "message_thread_id" in body else None
+            return web.json_response({"ok": True, "result": [
+                {"message_id": base + idx, "chat": {"id": chat_id},
+                 **({"message_thread_id": topic} if topic is not None else {})}
+                for idx in range(len(items))
+            ]})
         return web.json_response({"ok": True, "result": {"message_id": message_id}})
 
     def write_config(self, *, dry_run=False, direction="qq_to_tg", token=False, extra="", api_base=None, members=()):
@@ -432,6 +446,67 @@ root = {json.dumps(str(self.archive))}
         self.assertEqual(image["message_thread_id"], "7")
         self.assertEqual(json.loads(image["reply_parameters"]), {"message_id": 1})
 
+    async def test_sender_uploads_forward_card_and_album_anchor_over_ipc(self):
+        self.write_config(token=True)
+        digest = hashlib.sha256(PNG).hexdigest()
+        rel = Path("media") / "sha256" / digest[:2] / digest
+        run = Config(routes=[Route(GROUP, CHAT, "qq_to_tg", tg_topic_live=7)], dry_run=False, id_prefix="＃")
+        with closing(Storage.open(self.archive, run)) as storage:
+            # 1) 合并转发 660px 卡片锚（经 delivery_ipc v5 传轻量元数据，send 侧只读 open_card）
+            card_png = forward_card.render_card_png(
+                forward_card.CardSpec(
+                    nodes=(forward_card.CardNode(sender_label="甲", sender_id=None, body="跨进程卡片测试"),),
+                    total_count=1,
+                ),
+                {},
+            )
+            artifact = forward_card.save_card(self.archive, card_png)
+            m1, _ = storage.insert_message(GROUP, 82, body="[合并转发]", route_id=storage.route_ids[GROUP])
+            storage.enqueue("send_anchor", {
+                "forward_card": {
+                    "relative_path": artifact.relative_path, "sha256": artifact.sha256,
+                    "bytes": artifact.bytes, "width": artifact.width, "height": artifact.height,
+                },
+                "caption": "<b>＃测试用户</b> · 群 · 12-03 00:00\n<blockquote expandable>甲: 跨进程卡片测试</blockquote>\n完整内容：归档 ＃12345678",
+                "parse_mode": "HTML",
+                "fallback_text": "<b>＃测试用户</b> · 群 · 12-03 00:00\n完整内容：归档 ＃12345678",
+                "fallback_parse_mode": "HTML",
+                "_text_projected": True,
+            }, message_id=m1)
+
+            # 2) 两图相册锚（经 delivery_ipc v5 传 album_caption，仅 media[0] 带 caption）
+            (self.archive / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.archive / rel).write_bytes(PNG)
+            m2, _ = storage.insert_message(GROUP, 83, body="相册图文[图片][图片]", route_id=storage.route_ids[GROUP])
+            mid1 = storage.attach_media(m2, kind="image", ordinal=0)
+            mid2 = storage.attach_media(m2, kind="image", ordinal=1)
+            for mid in (mid1, mid2):
+                storage.update_image(mid, state="stored", relative_path=str(rel), bytes=len(PNG),
+                                     sha256=digest, mime="image/png")
+            storage.enqueue("send_anchor", {
+                "media_ids": [mid1, mid2],
+                "caption": "[12-03 00:00] 测试用户 · ＃87654321\n相册图文",
+                "fallback_text": "[12-03 00:00] 测试用户 · ＃87654321\n相册图文[图片][图片]",
+                "_text_projected": True,
+            }, message_id=m2)
+
+        receiver = await self.spawn("receive")
+        await self.connect(receiver)
+        sender = await self.spawn("send")
+        await self.eventually(lambda: len(self.select("SELECT relation FROM msg_map")) == 3, receiver, sender)
+        self.assertEqual([method for method, _ in self.tg_requests], ["sendPhoto", "sendMediaGroup"])
+        card_req = self.tg_requests[0][1]
+        self.assertEqual(card_req["photo"], card_png)
+        self.assertEqual(card_req["parse_mode"], "HTML")
+        self.assertIn("<blockquote expandable>", card_req["caption"])
+        album_req = self.tg_requests[1][1]
+        album_items = json.loads(album_req["media"])
+        self.assertEqual(len(album_items), 2)
+        self.assertIn("相册图文", album_items[0]["caption"])
+        self.assertNotIn("caption", album_items[1])
+        self.assertEqual(self.select("SELECT qq_message_id, relation FROM msg_map ORDER BY tg_message_id"),
+                         [(82, "anchor"), (83, "anchor"), (83, "media")])
+
     async def test_onebot_reporting_offline_does_not_require_ws_to_close(self):
         receiver = await self.spawn("receive")
         ws = await self.connect(receiver)
@@ -453,6 +528,59 @@ root = {json.dumps(str(self.archive))}
         peer = await self.open_ipc()
         self.assertEqual(await self.request(peer, **self.hello(chat=CHAT - 1)), {"error": "incompatible_sender"})
         self.assertEqual(self.select("SELECT state FROM outbox"), [("pending",)])
+
+    async def test_ipc_version_mismatch_refuses_sender_and_logs_rate_limited_warning(self):
+        # P2-3 & P2-4: IPC version=4 显式拒连不丢任务，且 receive 侧打限频 WARNING
+        receiver = await self.spawn("receive")
+        ws = await self.connect(receiver)
+        await self.emit(ws, 92, "版本不兼容时不丢任务")
+        await self.eventually(lambda: self.select("SELECT state FROM outbox"), receiver)
+        peer = await self.open_ipc()
+        bad_hello = self.hello() | {"version": 4}
+        self.assertEqual(await self.request(peer, **bad_hello), {"error": "incompatible_sender"})
+        self.assertEqual(self.select("SELECT state FROM outbox"), [("pending",)])
+        await self.stop(*receiver)
+
+        # 进程内验证 DeliveryServer 在连续两次 version=4 握手时只输出 1 条限频 WARNING
+        cfg = Config(routes=[Route(GROUP, CHAT, "qq_to_tg", tg_topic_live=7)],
+                     tg_api_base=f"http://{self.host}", dry_run=False, tg_bot_id=BOT)
+        with closing(Storage.open(self.archive, cfg)) as store:
+            runtime = Bridge(cfg, store)
+            server = delivery_ipc.DeliveryServer(runtime)
+
+            class FakeWriter:
+                def __init__(self):
+                    self.frames: list[bytes] = []
+                    self.transport = SimpleNamespace(abort=lambda: None)
+
+                def get_extra_info(self, name):
+                    if name == "socket":
+                        return SimpleNamespace(getsockopt=lambda *_: struct.pack("iII", 1, os.geteuid(), 1))
+                    return None
+
+                def write(self, data: bytes):
+                    self.frames.append(data)
+
+                async def drain(self):
+                    pass
+
+                def close(self):
+                    pass
+
+                async def wait_closed(self):
+                    pass
+
+            with self.assertLogs("delivery_ipc", "WARNING") as logs:
+                for _ in range(2):
+                    reader = asyncio.StreamReader()
+                    reader.feed_data((json.dumps(bad_hello) + "\n").encode())
+                    reader.feed_eof()
+                    writer = FakeWriter()
+                    await server.handle(reader, writer)
+                    self.assertEqual(json.loads(writer.frames[0]), {"error": "incompatible_sender"})
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("4", logs.output[0])
+            self.assertIn(str(delivery_ipc.PROTOCOL_VERSION), logs.output[0])
 
     async def test_split_cli_rejects_bad_max_text_and_non_loopback_plain_tg(self):
         for role, field, extra, api_base in (
