@@ -16,7 +16,7 @@ from urllib.parse import quote, unquote
 from archive_relations import FORWARD_EXPAND
 from archive_reader import Archive, PREVIEW_LIMIT, QueryError, media_metadata
 from bridge import Bridge, Config, Route, _archive_parts
-from qq_content import MAX_NODE_TEXT, saved_media_redactor
+from qq_content import MAX_NODE_TEXT, _without_cq, forward_token, saved_media_redactor
 from qq_media import NAME_LIMIT
 from reverse import ReverseDelivery
 from storage import Storage
@@ -296,10 +296,12 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((expanded["archive_id"], expanded["state"], expanded["reason"]),
                          (placeholder["archive_id"], "partial", "cycle"))
         self.assertEqual(expanded["capability"], "supported")
+        self.assertEqual(expanded["verified_by"], "response")
         parent, child = expanded["nodes"]
         self.assertEqual(child["parent_archive_id"], parent["archive_id"])
         self.assertEqual(self.by_archive_id(child["archive_id"])["body"], child["body"])
-        self.assertNotIn("untrusted-inner-sender", repr(expanded))
+        self.assertEqual(parent["sender_label"], "untrusted-inner-sender")
+        self.assertNotIn("untrusted-inner-sender", parent["body"])
         for term in ("Synthetic nested headline", "Nested card"):
             match, = self.query("search", query=term)["results"]
             self.assertIn(term.lower(), match["snippet"].lower())
@@ -312,6 +314,8 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.bridge._send_next(GROUP))
         self.assertTrue(await self.bridge._send_next(GROUP))
         self.assertEqual(self.latest_send()["reply_parameters"], {"message_id": 1001})
+        self.assertNotIn("untrusted-inner-sender", self.latest_send()["text"])
+        self.assertIn("cycle", self.latest_send()["text"])
         self.assertFalse(await self.bridge._send_next(GROUP))
 
     async def test_literal_multiline_forward_search_also_finds_saved_nodes(self):
@@ -445,7 +449,8 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved["state"], "expanded")
                 expected = "[图片]" if with_media else bare
                 body = f"Project notes {expected} end!\n" + "-" * MAX_NODE_TEXT
-                self.assertEqual(saved["nodes"][0]["body"], body[:MAX_NODE_TEXT])
+                suffix = "…(已截断)"
+                self.assertEqual(saved["nodes"][0]["body"], body[:MAX_NODE_TEXT - len(suffix)] + suffix)
 
     async def test_capture_checks_clipped_names_against_sibling_and_nested_sources(self):
         alias = "Clipped-fixture:" + "abc123" * 31
@@ -839,22 +844,311 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         await self.message(80, segment("forward", id="https://external.invalid/opaque-secret"))
         self.assertFalse(await self.bridge._forward_next())
         self.onebot.call.assert_not_awaited()
-        invalid_cases = (
-            (81, {"status": "ok", "retcode": 0, "data": {"messages": [node(segment("text", text="foreign data"))]}}),
-            (82, forward_page(node(segment("text", text="other group"), group_id=GROUP + 1))),
-            (83, forward_page({"content": [segment("text", text="unsupported adapter")]})),
+        self.assertEqual(self.get(80)["forwards"][0]["reason"], "unsupported_reference")
+
+        # 缺 group_id 与 content 布局均兼容 LLBot，应正常展开
+        valid_cases = (
+            (81, "request", {"status": "ok", "retcode": 0,
+                             "data": {"messages": [node(segment("text", text="request scoped node"))]}}),
+            (83, "response", forward_page({"content": [segment("text", text="llbot content node")],
+                                           "message_format": "array", "message_type": "group"})),
         )
-        for msg_id, response in invalid_cases:
+        for msg_id, expected_verified, response in valid_cases:
+            self.onebot.call.side_effect = [response]
+            await self.message(msg_id, segment("forward", id="opaque"))
+            self.assertTrue(await self.bridge._forward_next())
+            forward, = self.get(msg_id)["forwards"]
+            self.assertEqual((forward["state"], forward["verified_by"]), ("expanded", expected_verified))
+            self.assertEqual(len(forward["nodes"]), 1)
+
+        invalid_cases = (
+            (82, "unverified_group", forward_page(node(segment("text", text="other group"), group_id=GROUP + 1))),
+            (84, "unverified_group", forward_page(node(segment("text", text="wrong data group")), group=GROUP + 1)),
+            (850, "unsupported_format", {"status": "ok", "retcode": 0,
+                                         "data": {"messages": [node(segment("text", text="bad format data"))],
+                                                  "message_format": "string"}}),
+            (851, "unsupported_format", forward_page({"content": [segment("text", text="bad format row")],
+                                                      "message_format": "cqcode"})),
+            (852, "unsupported_format", forward_page({"content": [segment("text", text="x")] * 129})),
+            (853, "unsupported_format", forward_page({"message": [segment("text", text="a")],
+                                                      "content": [segment("text", text="b")]})),
+        )
+        for msg_id, expected_reason, response in invalid_cases:
             self.onebot.call.side_effect = [response]
             await self.message(msg_id, segment("forward", id="opaque"))
             self.assertTrue(await self.bridge._forward_next())
             forward, = self.get(msg_id)["forwards"]
             self.assertEqual(forward["nodes"], [])
+            self.assertEqual(forward["reason"], expected_reason)
             self.assertIn(forward["state"], ("failed", "unsupported"))
-        self.assertEqual(self.onebot.call.await_count, len(invalid_cases))
+            summary_count = self.store.db.execute(
+                "SELECT count(*) FROM outbox WHERE message_id = ? AND kind = 'send_part'",
+                (self.store.message_by_qq(GROUP, msg_id)["id"],),
+            ).fetchone()[0]
+            self.assertEqual(summary_count, 0)
+        self.assertEqual(self.onebot.call.await_count, len(valid_cases) + len(invalid_cases))
         self.assertNotIn("opaque-secret", str(tuple(self.store.message_by_qq(GROUP, 80))))
-        for word in ("foreign data", "other group", "unsupported adapter"):
+        for word in ("other group", "wrong data group", "bad format data", "bad format row"):
             self.assertEqual(self.query("search", query=word)["results"], [])
+
+    async def test_forward_token_accepts_base64_and_rejects_urls_paths_spaces_colons(self):
+        llbot_token = "1wueTDeGaBzu0lxXZYiDdbToVWCFYn8a29F/lO3rcZvuV9q5/3QB2Ev+YYmsOA/q"
+        for good in (llbot_token, "abc+def/ghi==", "/9j/4AAQSkZJRgABAQ==", "a" * 160, "plain_token-1"):
+            with self.subTest(good=good):
+                self.assertEqual(forward_token(good), good)
+        for bad in ("https://external.invalid/opaque", "../a", "/etc/passwd", "/",
+                    "has space", "has\ttab", "foo:bar", "", "a" * 161):
+            with self.subTest(bad=bad):
+                self.assertIsNone(forward_token(bad))
+        self.assertEqual(_without_cq(f"prefix [CQ:forward,id={llbot_token}] suffix"), "prefix [合并转发] suffix")
+        self.assertEqual(_without_cq("prefix [CQ:forward,id=/etc/passwd] suffix"), "prefix [合并转发]")
+
+        self.onebot.call.side_effect = [
+            {"status": "ok", "retcode": 0,
+             "data": {"messages": [{"content": [segment("text", text="decoded token content")],
+                                    "message_format": "array", "message_type": "group"}]}},
+        ]
+        await self.message(120, segment("forward", id=llbot_token))
+        self.assertTrue(await self.bridge._forward_next())
+        forward, = self.get(120)["forwards"]
+        self.assertEqual((forward["state"], forward["verified_by"]), ("expanded", "request"))
+        self.assertEqual(forward["nodes"][0]["body"], "decoded token content")
+        self.assertNotIn(llbot_token, "\n".join(self.store.db.iterdump()))
+
+    async def test_llbot_forward_content_layout_sender_media_nesting_and_verified_by(self):
+        from test_qq_media import PNG, QQStub, Response
+
+        locator = "https://multimedia.nt.qq.com.cn/download?signature=llbot-secret"
+        media_session = QQStub(Response(PNG))
+        self.config.bot_uin = 1094950020
+        self.open()
+        self.bridge.media_session = media_session
+        nested_token = "child+token/123=="
+        self.onebot.call.side_effect = [
+            {
+                "status": "ok",
+                "retcode": 0,
+                "data": {
+                    "messages": [
+                        {
+                            "content": [segment("text", text="see picture "), segment("image", url=locator)],
+                            "sender": {"nickname": "Lucas Lue", "user_id": 1094950020},
+                            "time": 1796183156,
+                            "message_format": "array",
+                            "message_type": "group",
+                        },
+                        {
+                            "content": [segment("forward", id=nested_token)],
+                            "sender": {"card": "GroupCard", "nickname": "FallbackNick", "user_id": 2002},
+                            "time": 1796183157,
+                            "message_format": "array",
+                            "message_type": "group",
+                        },
+                    ],
+                },
+            },
+            {
+                "status": "ok",
+                "retcode": 0,
+                "data": {
+                    "group_id": GROUP + 1,
+                    "messages": [
+                        {
+                            "content": [segment("text", text="nested reply body")],
+                            "sender": {"nickname": "InnerSender", "user_id": 2003},
+                            "time": 1796183158,
+                            "message_format": "array",
+                            "message_type": "group",
+                        },
+                    ],
+                },
+            },
+        ]
+        # GROUP + 1 开启了 show_sender=True
+        await self.message(121, segment("forward", id="llbot+root/token=="), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._fetch_next())
+        detail = self.get(121, group=GROUP + 1)
+        forward, = detail["forwards"]
+        self.assertEqual((forward["state"], forward["verified_by"]), ("expanded", "request"))
+        self.assertEqual([n["sender_label"] for n in forward["nodes"]], ["Lucas Lue", "GroupCard", "InnerSender"])
+        self.assertEqual(forward["nodes"][0]["media_ids"], [detail["media"][0]["media_id"]])
+        self.assertEqual(detail["media"][0]["state"], "stored")
+        self.assertNotIn("llbot-secret", "\n".join(self.store.db.iterdump()))
+
+        # 发送锚点、摘要和图片
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        summary = self.latest_send()["text"]
+        self.assertIn("Lucas Lue: see picture [图片]", summary)
+        self.assertIn("GroupCard: [合并转发]", summary)
+        self.assertIn("  InnerSender: nested reply body", summary)
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        self.assertEqual(self.tg.call.await_args.args, ("sendPhoto",))
+
+        # 响应自带匹配 group_id 时记录 verified_by='response'
+        self.onebot.call.side_effect = [forward_page(node(segment("text", text="with group")), group=GROUP + 1)]
+        await self.message(122, segment("forward", id="resp_token"), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertEqual(self.get(122, group=GROUP + 1)["forwards"][0]["verified_by"], "response")
+
+    async def test_forward_truncation_notices_and_sender_redaction(self):
+        # 1) 逐节点超 MAX_NODE_TEXT 追加 …(已截断)，且发送者昵称中的 URL 被脱敏
+        long_text = "A" * (MAX_NODE_TEXT + 50)
+        self.onebot.call.side_effect = [
+            {
+                "status": "ok",
+                "retcode": 0,
+                "data": {
+                    "messages": [
+                        {
+                            "content": [segment("text", text=long_text)],
+                            "sender": {"nickname": "Alice https://evil.invalid/leak-token", "user_id": 3001},
+                            "message_format": "array",
+                            "message_type": "group",
+                        },
+                    ],
+                },
+            },
+        ]
+        await self.message(130, segment("forward", id="trunc_node"), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        detail = self.get(130, group=GROUP + 1)
+        node0 = detail["forwards"][0]["nodes"][0]
+        self.assertEqual(len(node0["body"]), MAX_NODE_TEXT)
+        self.assertTrue(node0["body"].endswith("…(已截断)"))
+        self.assertEqual(node0["sender_label"], "Alice [链接]")
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        summary_text = self.latest_send()["text"]
+        self.assertIn("Alice [链接]:", summary_text)
+        self.assertIn("…(已截断)", summary_text)
+        for leak in ("evil.invalid", "leak-token"):
+            self.assertNotIn(leak, summary_text)
+            self.assertNotIn(leak, json.dumps(detail))
+            self.assertNotIn(leak, "\n".join(self.store.db.iterdump()))
+
+        # 2) 摘要超出 1600 字符按节点拼装，末尾提示未显示条数和归档短 ID
+        many_nodes = [
+            {"content": [segment("text", text=f"N{i:02d}-" + "x" * 280)],
+             "sender": {"nickname": f"User{i}"}, "message_format": "array", "message_type": "group"}
+            for i in range(10)
+        ]
+        self.onebot.call.side_effect = [{"status": "ok", "retcode": 0, "data": {"messages": many_nodes}}]
+        await self.message(131, segment("forward", id="many_nodes"), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        msg131 = self.get(131, group=GROUP + 1)
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        self.assertTrue(await self.bridge._send_next(GROUP + 1))
+        overflow_summary = self.latest_send()["text"]
+        self.assertLessEqual(len(overflow_summary), min(1600, self.config.max_text))
+        self.assertIn(f"条节点未显示，完整内容见归档 #{msg131['archive_id'][:8]}", overflow_summary)
+        self.assertIn("… 还有 ", overflow_summary)
+
+        # 3) content.reason（node_limit）与 media_limit 均附加部分展开说明
+        self.config.archive["forward_max_nodes"] = 2
+        self.open()
+        self.onebot.call.side_effect = [
+            {"status": "ok", "retcode": 0,
+             "data": {"messages": [node(segment("text", text=f"item {i}")) for i in range(5)]}},
+        ]
+        await self.message(132, segment("forward", id="hit_node_limit"))
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        partial_summary = self.latest_send()["text"]
+        self.assertIn("node_limit", partial_summary)
+        self.assertIn("仅部分展开", partial_summary)
+        self.assertIn("2/5", partial_summary)
+
+        # media_limit 触发部分展开提示
+        self.config.archive["forward_max_nodes"] = 32
+        self.open()
+        too_many_images = [segment("image", url=f"https://multimedia.nt.qq.com.cn/p?id={i}") for i in range(35)]
+        self.onebot.call.side_effect = [
+            {"status": "ok", "retcode": 0, "data": {"messages": [node(*too_many_images)]}},
+        ]
+        await self.message(133, segment("forward", id="hit_media_limit"))
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        media_summary = self.latest_send()["text"]
+        self.assertIn("media_limit", media_summary)
+        self.assertIn("仅部分展开", media_summary)
+
+    async def test_legacy_archive_without_new_forward_columns_is_readable_and_migrates(self):
+        legacy_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(legacy_tmp.cleanup)
+        legacy_root = Path(legacy_tmp.name)
+        store = Storage.open(legacy_root)
+        route_id = store.set_route(GROUP, CHAT, topic_map={"live": TOPIC})
+        msg_id, _ = store.insert_message(GROUP, 140, body="[合并转发]", route_id=route_id)
+        store.relations.add_forward(msg_id, 0, None, False, 0, {})
+        fwd = store.db.execute("SELECT * FROM qq_forwards WHERE message_id = ?", (msg_id,)).fetchone()
+        store.db.execute("UPDATE qq_forwards SET state = 'expanded', reason = NULL WHERE id = ?", (fwd["id"],))
+        store.relations.add_forward_node(fwd["id"], None, "legacy node body", "legacy node body", None)
+        # 模拟旧库：重建不含 verified_by / sender_label 的表结构并保留旧行
+        store.db.execute("PRAGMA foreign_keys = OFF")
+        store.db.executescript("""
+            CREATE TABLE qq_forwards_old (
+                id INTEGER PRIMARY KEY,
+                archive_key TEXT NOT NULL UNIQUE,
+                message_id INTEGER NOT NULL REFERENCES messages(id),
+                ordinal INTEGER NOT NULL,
+                job_id INTEGER UNIQUE REFERENCES outbox(id),
+                state TEXT NOT NULL,
+                reason TEXT,
+                capability TEXT NOT NULL DEFAULT 'unknown',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (message_id, ordinal)
+            );
+            INSERT INTO qq_forwards_old
+                SELECT id, archive_key, message_id, ordinal, job_id, state, reason, capability, attempts FROM qq_forwards;
+            DROP TABLE qq_forwards;
+            ALTER TABLE qq_forwards_old RENAME TO qq_forwards;
+
+            CREATE TABLE qq_forward_nodes_old (
+                id INTEGER PRIMARY KEY,
+                archive_key TEXT NOT NULL UNIQUE,
+                forward_id INTEGER NOT NULL REFERENCES qq_forwards(id),
+                parent_id INTEGER REFERENCES qq_forward_nodes(id),
+                body TEXT NOT NULL,
+                search_text TEXT NOT NULL,
+                reason TEXT
+            );
+            INSERT INTO qq_forward_nodes_old
+                SELECT id, archive_key, forward_id, parent_id, body, search_text, reason FROM qq_forward_nodes;
+            DROP TABLE qq_forward_nodes;
+            ALTER TABLE qq_forward_nodes_old RENAME TO qq_forward_nodes;
+        """)
+        store.db.commit()
+        store.close()
+
+        # 只读侧直接读旧库（尚未迁移）不报错且返回 null
+        answer, _ = Archive(legacy_root)._run(
+            {"version": 1, "op": "get", "qq_group_id": str(GROUP), "qq_message_id": "140"}, os.geteuid()
+        )
+        legacy_fwd, = answer["message"]["forwards"]
+        self.assertIsNone(legacy_fwd["verified_by"])
+        self.assertIsNone(legacy_fwd["nodes"][0]["sender_label"])
+        self.assertEqual(legacy_fwd["nodes"][0]["body"], "legacy node body")
+
+        # 重新打开触发幂等迁移，数据不丢失且再次打开仍幂等
+        for _ in range(2):
+            migrated = Storage.open(legacy_root)
+            try:
+                fwd_cols = {r[0] for r in migrated.db.execute("SELECT name FROM pragma_table_info('qq_forwards')")}
+                node_cols = {r[0] for r in migrated.db.execute("SELECT name FROM pragma_table_info('qq_forward_nodes')")}
+                self.assertIn("verified_by", fwd_cols)
+                self.assertIn("sender_label", node_cols)
+            finally:
+                migrated.close()
+        after, _ = Archive(legacy_root)._run(
+            {"version": 1, "op": "get", "qq_group_id": str(GROUP), "qq_message_id": "140"}, os.geteuid()
+        )
+        self.assertEqual(after["message"]["forwards"][0]["nodes"][0]["body"], "legacy node body")
+        self.assertIsNone(after["message"]["forwards"][0]["verified_by"])
+        self.assertIsNone(after["message"]["forwards"][0]["nodes"][0]["sender_label"])
 
     async def test_forward_limits_and_legacy_media_status_do_not_interfere(self):
         self.config.archive.update(forward_max_depth=1, forward_max_nodes=2, forward_max_bytes=1024)

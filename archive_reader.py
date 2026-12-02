@@ -724,8 +724,10 @@ class Archive:
             SELECT n.*, p.archive_key AS parent_key FROM qq_forward_nodes AS n
             LEFT JOIN qq_forward_nodes AS p ON p.id = n.parent_id WHERE n.forward_id = ? ORDER BY n.id LIMIT ?
         """, (forward["id"], limit + 1)).fetchall()
+        verified_by = forward["verified_by"] if "verified_by" in forward.keys() else None
         return {"archive_id": forward["archive_key"], "ordinal": forward["ordinal"], "state": forward["state"],
                 "reason": forward["reason"], "capability": forward["capability"], "attempts": forward["attempts"],
+                "verified_by": verified_by if verified_by in ("response", "request") else None,
                 "nodes": [self._forward_node(db, node, redact) for node in nodes[:limit]],
                 "nodes_truncated": len(nodes) > limit}
 
@@ -733,7 +735,12 @@ class Archive:
     def _forward_node(db, node, redact):
         media = db.execute("SELECT media_id FROM qq_forward_media WHERE node_id = ? ORDER BY media_id LIMIT ?",
                            (node["id"], qq_content.MAX_FORWARD_MEDIA)).fetchall()
+        raw_sender = node["sender_label"] if "sender_label" in node.keys() else None
+        sender_label = (visible_text(qq_content.redact_locators(raw_sender[:SENDER_LIMIT + TEXT_LOOKAHEAD], redact),
+                                     SENDER_LIMIT, has_media=bool(media), redact=redact)
+                        if isinstance(raw_sender, str) and raw_sender.strip() else None)
         return {"archive_id": node["archive_key"], "parent_archive_id": node["parent_key"],
+                "sender_label": sender_label,
                 "body": visible_text(node["body"], qq_content.MAX_NODE_TEXT, has_media=bool(media), redact=redact),
                 "reason": node["reason"],
                 "media_ids": [str(row["media_id"]) for row in media]}

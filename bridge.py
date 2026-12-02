@@ -274,7 +274,7 @@ def _segments(message: Any) -> list[dict[str, Any]]:
 
 
 def render_onebot_message(event: dict[str, Any], cfg: Config, *, archive: bool = False,
-                          route: Route | None = None) -> Outbound | None:
+                          route: Route | None = None, ignore_bot_uin: bool = True) -> Outbound | None:
     """把一条 OneBot 群消息渲染成发往 TG 的内容；不需要转发的返回 None。"""
     if event.get("post_type") != "message" or event.get("message_type") != "group":
         return None
@@ -282,7 +282,7 @@ def render_onebot_message(event: dict[str, Any], cfg: Config, *, archive: bool =
     if route is None or (not archive and not route.allows_qq_to_tg):
         return None
     sender = int(event.get("user_id") or 0)
-    if cfg.bot_uin and sender == cfg.bot_uin:          # 防回环：自己发的不要转
+    if ignore_bot_uin and cfg.bot_uin and sender == cfg.bot_uin:  # 防回环：自己发的不要转
         return None
 
     out = Outbound()
@@ -331,6 +331,90 @@ def render_onebot_message(event: dict[str, Any], cfg: Config, *, archive: bool =
 def _qq_sender_label(event: dict[str, Any], sender_id: int) -> str:
     sender = event.get("sender") or {}
     return str(sender.get("card") or sender.get("nickname") or sender_id)
+
+
+_NODE_TRUNCATE_SUFFIX = "…(已截断)"
+_FORWARD_PARTIAL_REASONS = {
+    "node_limit": "节点数达上限",
+    "depth_limit": "嵌套层数达上限",
+    "byte_limit": "响应大小达上限",
+    "action_timeout": "拉取超时",
+    "action_unavailable": "拉取服务暂不可用",
+    "action_rejected": "拉取请求被拒绝",
+    "media_limit": "媒体数量达上限",
+    "cycle": "检测到循环引用",
+    "repeated_reference": "跳过重复引用",
+    "unsupported_reference": "包含不支持的子转发引用",
+    "unsupported_action": "适配器不支持展开",
+    "unsupported_format": "响应格式不支持",
+    "unverified_group": "子转发群校验未通过",
+    "unverified_forward": "子转发标识校验未通过",
+}
+
+
+def _truncate_node_text(text: str, limit: int = qq_content.MAX_NODE_TEXT) -> str:
+    if len(text) <= limit:
+        return text
+    keep = max(0, limit - len(_NODE_TRUNCATE_SUFFIX))
+    return text[:keep] + _NODE_TRUNCATE_SUFFIX
+
+
+def _forward_sender_label(event: dict[str, Any]) -> str | None:
+    sender = event.get("sender")
+    if isinstance(sender, dict):
+        for key in ("card", "nickname"):
+            value = sender.get(key)
+            if isinstance(value, str) and (label := " ".join(value.split())):
+                return label[:120]
+    user_id = event.get("user_id")
+    if type(user_id) is int and user_id != 0:
+        return str(user_id)
+    return None
+
+
+def _forward_partial_notice(reason: str, content: qq_content.ForwardExpansion) -> str:
+    detail = _FORWARD_PARTIAL_REASONS.get(reason, reason)
+    if reason == "node_limit" and content.expected_nodes > len(content.nodes):
+        return f"（仅部分展开：{detail}，已展开 {len(content.nodes)}/{content.expected_nodes} 条，{reason}）"
+    return f"（仅部分展开：{detail}，{reason}）"
+
+
+def _build_forward_summary(rendered_lines: list[str], archive_key: str, max_text: int,
+                           partial_notice: str = "") -> str:
+    limit = min(1600, max_text)
+    header = "[合并转发]"
+    full_parts = [header, *rendered_lines]
+    if partial_notice:
+        full_parts.append(partial_notice)
+    full_text = "\n".join(full_parts)
+    if len(full_text) <= limit:
+        return full_text
+
+    overflow_template = f"… 还有 {{count}} 条节点未显示，完整内容见归档 #{archive_key[:8]}"
+    max_overflow = overflow_template.format(count=len(rendered_lines))
+    partial_cost = (1 + len(partial_notice)) if partial_notice else 0
+    # 尾部提示至少预留 64 字符，确保省略条数与部分展开说明不被静默截断
+    footer_budget = max(64, 1 + len(max_overflow) + partial_cost)
+    body_budget = max(0, limit - len(header) - footer_budget)
+
+    shown: list[str] = []
+    used = 0
+    for line in rendered_lines:
+        addition = 1 + len(line)
+        if used + addition > body_budget:
+            if not shown and body_budget > 1:
+                shown.append(_truncate_node_text(line, max(len(_NODE_TRUNCATE_SUFFIX), body_budget - 1)))
+            break
+        shown.append(line)
+        used += addition
+
+    remaining = len(rendered_lines) - len(shown)
+    parts = [header, *shown]
+    if remaining > 0:
+        parts.append(overflow_template.format(count=remaining))
+    if partial_notice:
+        parts.append(partial_notice)
+    return "\n".join(parts)[:limit]
 
 
 def _tagify(text: str) -> str:
@@ -850,8 +934,9 @@ class Bridge:
     def _set_forward_result(self, forward, state, reason, content, attempts):
         self.storage.db.execute("""
             UPDATE qq_forwards SET state = ?, reason = ?, attempts = ?,
-                capability = CASE WHEN ? = 'unknown' THEN capability ELSE ? END WHERE id = ?
-        """, (state, reason, attempts, content.capability, content.capability, forward["id"]))
+                capability = CASE WHEN ? = 'unknown' THEN capability ELSE ? END,
+                verified_by = ? WHERE id = ?
+        """, (state, reason, attempts, content.capability, content.capability, content.verified_by, forward["id"]))
 
     def _store_forward_nodes(self, forward, content, message, payload):
         store = self.storage
@@ -859,11 +944,32 @@ class Bridge:
         route = self.cfg.qq_routes[group]
         priority = int(message["is_backfill"])
         simulation = {"simulation_only": payload.get("simulation_only") is True}
-        bodies = [render_onebot_message(node.event, self.cfg, archive=True, route=route).text[:qq_content.MAX_NODE_TEXT]
-                  for node in content.nodes]
+        bodies: list[str] = []
+        senders: list[str | None] = []
+        rendered_lines: list[str] = []
+        depths: list[int] = []
+        for node in content.nodes:
+            depth = 0 if node.parent is None else depths[node.parent] + 1
+            depths.append(depth)
+            rendered = render_onebot_message(node.event, self.cfg, archive=True, route=route, ignore_bot_uin=False)
+            body = _truncate_node_text(rendered.text if rendered is not None else "")
+            sender_label = _forward_sender_label(node.event)
+            bodies.append(body)
+            senders.append(sender_label)
+            if route.show_sender and sender_label:
+                line = f"{sender_label}: {body}" if body else f"{sender_label}:"
+            else:
+                line = body
+            if depth:
+                indent = "  " * depth
+                line = indent + line.replace("\n", "\n" + indent)
+            rendered_lines.append(line)
+        total_originals = sum(len(node.originals) for node in content.nodes)
+        partial_reason = content.reason or ("media_limit" if total_originals > qq_content.MAX_FORWARD_MEDIA else None)
         parent = None
         history_allowed = not priority or route.backfill and self.cfg.archive["allow_backfill"]
-        if bodies and history_allowed and route.allows_qq_to_tg and message["route_id"] == store.route_ids[group]:
+        if (content.nodes and content.state in ("expanded", "partial")
+                and history_allowed and route.allows_qq_to_tg and message["route_id"] == store.route_ids[group]):
             parent = store.db.execute("""
                 SELECT id, state FROM outbox WHERE message_id = ? AND route_id = ?
                 AND kind IN ('send_anchor', 'send_part')
@@ -872,23 +978,27 @@ class Bridge:
                     AND json_type(payload_json, '$.forward_summary') IS NULL END
                 ORDER BY id DESC LIMIT 1
             """, (message_id, message["route_id"])).fetchone()
-        summary = "\n".join(bodies)
         if parent is not None and parent["state"] != "dead":
-            summary_text = ("[合并转发]\n" + summary)[:min(1600, self.cfg.max_text)]
+            partial_notice = _forward_partial_notice(partial_reason, content) if partial_reason else ""
+            summary_text = _build_forward_summary(rendered_lines, message["archive_key"], self.cfg.max_text,
+                                                  partial_notice=partial_notice)
             parent = store.enqueue("send_part", {"text": summary_text, "forward_summary": True,
                                                 "forward_id": forward["id"], **simulation},
                                    priority=priority, message_id=message_id, depends_on=parent["id"])
         else:
             parent = None
+        summary = "\n".join(bodies)
         if summary:
             store.append_search_text(message_id, "合并转发 " + " ".join(summary.splitlines()))
         nodes, sources = [], {}
         budget = qq_content.MAX_FORWARD_MEDIA
-        for node, body in zip(content.nodes, bodies):
+        for node, body, sender_label in zip(content.nodes, bodies, senders):
             originals = node.originals[:budget]
             reason = node.reason or ("media_limit" if len(originals) < len(node.originals) else None)
             parent_node = nodes[node.parent] if node.parent is not None else None
-            node_id = store.relations.add_forward_node(forward["id"], parent_node, body, _normalize(body), reason)
+            node_id = store.relations.add_forward_node(
+                forward["id"], parent_node, body, _normalize(body), reason, sender_label=sender_label,
+            )
             nodes.append(node_id)
             budget -= len(originals)
             for segment in originals:

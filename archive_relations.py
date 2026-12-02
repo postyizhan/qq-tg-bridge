@@ -74,6 +74,7 @@ _SCHEMA = (
         reason TEXT,
         capability TEXT NOT NULL DEFAULT 'unknown' CHECK (capability IN ('unknown', 'supported', 'unsupported')),
         attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        verified_by TEXT,
         UNIQUE (message_id, ordinal)
     )""",
     """CREATE TABLE IF NOT EXISTS qq_forward_nodes (
@@ -83,7 +84,8 @@ _SCHEMA = (
         parent_id INTEGER REFERENCES qq_forward_nodes(id),
         body TEXT NOT NULL,
         search_text TEXT NOT NULL,
-        reason TEXT
+        reason TEXT,
+        sender_label TEXT
     )""",
     """CREATE INDEX IF NOT EXISTS qq_forward_nodes_order ON qq_forward_nodes(forward_id, id)""",
     """CREATE TABLE IF NOT EXISTS qq_forward_media (
@@ -169,6 +171,11 @@ class ArchiveRelations:
         with self.store.transaction():
             for statement in _SCHEMA:
                 self.db.execute(statement)
+            for table, column in (("qq_forwards", "verified_by"), ("qq_forward_nodes", "sender_label")):
+                if not self.db.execute(
+                    f"SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?", (column,)
+                ).fetchone():
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
     def confirmed_anchor(self, group, qq_id, target):
         return self.db.execute("SELECT mm.*, m.archive_key " + CONFIRMED_TG + """
@@ -243,11 +250,11 @@ class ArchiveRelations:
             )
         """, (FORWARD_EXPAND,))
 
-    def add_forward_node(self, forward, parent, body, search_text, reason):
+    def add_forward_node(self, forward, parent, body, search_text, reason, sender_label=None):
         return self.db.execute("""
-            INSERT INTO qq_forward_nodes(archive_key, forward_id, parent_id, body, search_text, reason)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (uuid.uuid4().hex, forward, parent, body, search_text, reason)).lastrowid
+            INSERT INTO qq_forward_nodes(archive_key, forward_id, parent_id, body, search_text, reason, sender_label)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (uuid.uuid4().hex, forward, parent, body, search_text, reason, sender_label)).lastrowid
 
     def add_recall(self, event, route, message_id, now, dry_run):
         group = route.qq_group_id

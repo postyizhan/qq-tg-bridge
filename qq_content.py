@@ -40,9 +40,9 @@ _LABELS = {"reply": "[引用]", "forward": "[合并转发]"}
 _SPECIAL_CQ = re.compile(r"\[CQ:(reply|forward|json|xml|share|card|rich|rich_card|app|miniapp|contact|music|location)"
                          r"(?=[,\]]|$)", re.IGNORECASE)
 _HUMAN_TEXT_CQ = re.compile(_SPECIAL_CQ.pattern + "|" + qq_media._CQ_MEDIA.pattern, re.IGNORECASE)
-_CQ_REFERENCE = re.compile(r"\[CQ:(?:reply,id=-?[0-9]{1,19}|forward,id=[A-Za-z0-9_-]{1,160})\]", re.IGNORECASE)
+_CQ_REFERENCE = re.compile(r"\[CQ:(?:reply,id=-?[0-9]{1,19}|forward,id=(?!/)[A-Za-z0-9_+/=-]{1,160})\]", re.IGNORECASE)
 _KIND = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,160}")
+_TOKEN = re.compile(r"[A-Za-z0-9_+/=-]{1,160}")
 _ID = re.compile(r"-?(?:0|[1-9][0-9]{0,18})")
 # Bound each probe even when a dot or hyphen can start another candidate.
 _HOST_LABELS = r"(?:[a-z0-9-]{1,63}+\.){1,126}"
@@ -90,7 +90,12 @@ def qq_time(value):
 
 
 def forward_token(value):
-    return value if isinstance(value, str) and _TOKEN.fullmatch(value) else None
+    if not isinstance(value, str) or not _TOKEN.fullmatch(value):
+        return None
+    # 绝对路径形状（全小写/数字/连字符）不是转发标识；真实 Base64 令牌必然混有大写或 +/=
+    if value.startswith("/") and not any(ch.isupper() or ch in "+=" for ch in value):
+        return None
+    return value
 
 
 def _plain_pass(value):
@@ -516,6 +521,42 @@ class ForwardError(ValueError):
         self.retryable = retryable
 
 
+def _forward_segments(row):
+    if not isinstance(row, dict):
+        raise ForwardError("unsupported_format")
+    has_message, has_content = "message" in row, "content" in row
+    if has_message == has_content:
+        raise ForwardError("unsupported_format")
+    if "message_format" in row and row["message_format"] != "array":
+        raise ForwardError("unsupported_format")
+    segments = row["message"] if has_message else row["content"]
+    if not isinstance(segments, list) or len(segments) > 128:
+        raise ForwardError("unsupported_format")
+    return segments
+
+
+def _forward_event(row, segments, group):
+    event = {
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": group,
+        "message": segments,
+        "raw_message": row.get("raw_message"),
+    }
+    sender = row.get("sender")
+    if isinstance(sender, dict):
+        event["sender"] = sender
+    user_id = qq_id(row.get("user_id"))
+    if user_id is None and isinstance(sender, dict):
+        user_id = qq_id(sender.get("user_id"))
+    if user_id is not None:
+        event["user_id"] = user_id
+    source_time = qq_id(row.get("time"), allow_zero=True)
+    if source_time is not None:
+        event["time"] = source_time
+    return event
+
+
 def _forward_page(reply, group, token, remaining):
     if not isinstance(reply, dict) or type(reply.get("retcode")) is not int:
         raise ForwardError("unsupported_format")
@@ -525,9 +566,11 @@ def _forward_page(reply, group, token, remaining):
     if status == "failed" and code != 0:
         raise ForwardError("action_rejected", retryable=code == 429)
     if (status != "ok" or code != 0 or not isinstance(data, dict)
-            or data.keys() - {"group_id", "messages", "id", "message_type"}):
+            or data.keys() - {"group_id", "messages", "id", "message_type", "message_format"}
+            or ("message_format" in data and data["message_format"] != "array")):
         raise ForwardError("unsupported_format")
-    if type(data.get("group_id")) is not int or data["group_id"] != group or not _scope(data, group):
+    has_group = "group_id" in data
+    if (has_group and (type(data["group_id"]) is not int or data["group_id"] != group)) or not _scope(data, group):
         raise ForwardError("unverified_group")
     if data.get("id", token) != token:
         raise ForwardError("unverified_forward")
@@ -540,12 +583,13 @@ def _forward_page(reply, group, token, remaining):
     rows = data.get("messages")
     if not isinstance(rows, list):
         raise ForwardError("unsupported_format")
+    parsed = []
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("message"), list) or len(row["message"]) > 128:
-            raise ForwardError("unsupported_format")
+        segments = _forward_segments(row)
         if not _scope(row, group) or row.get("post_type", "message") != "message":
             raise ForwardError("unverified_group")
-    return rows, size
+        parsed.append((row, segments))
+    return parsed, size, ("response" if has_group else "request")
 
 
 @dataclass
@@ -562,6 +606,8 @@ class ForwardExpansion:
     reason: str | None = None
     retry: str | None = None
     capability: str = "unknown"
+    verified_by: str | None = None
+    expected_nodes: int = 0
 
     @classmethod
     async def fetch(cls, onebot, group, token, settings):
@@ -591,9 +637,12 @@ class ForwardExpansion:
                     raise TimeoutError()
                 async with asyncio.timeout(remaining):
                     reply = await onebot.call("get_forward_msg", {"id": value, "group_id": group}, timeout=remaining)
-                rows, size = _forward_page(reply, group, value, size_left)
+                parsed, size, page_verified_by = _forward_page(reply, group, value, size_left)
                 size_left -= size
                 result.capability = "supported"
+                if result.verified_by is None or page_verified_by == "request":
+                    result.verified_by = page_verified_by
+                result.expected_nodes += len(parsed)
             except TimeoutError:
                 result._error("action_timeout", parent, retryable=True)
                 return
@@ -606,8 +655,7 @@ class ForwardExpansion:
                     result.capability = "unsupported"
                 return
             ancestors = ancestors | {value}
-            events = [{"post_type": "message", "message_type": "group", "group_id": group, "message": row["message"],
-                       "raw_message": row.get("raw_message")} for row in rows]
+            events = [_forward_event(row, segments, group) for row, segments in parsed]
             for event in events:
                 if len(result.nodes) >= limit:
                     result._error("node_limit", parent)
@@ -632,6 +680,10 @@ class ForwardExpansion:
             self.retry = code
         if parent is not None and self.nodes[parent].reason is None:
             self.nodes[parent].reason = code
+
+    @property
+    def truncated(self):
+        return self.reason is not None or len(self.nodes) < self.expected_nodes
 
     @property
     def state(self):

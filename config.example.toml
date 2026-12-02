@@ -69,8 +69,8 @@ backfill_interval_seconds = 1          # 两次历史调用的最小间隔，0.1
 backfill_max_backlog = 1000            # 启用路由的历史待办达到此值后暂停取下一页
 auto_gap_repair = false                # 已观察到恢复的风险区间可选补抓，仅本地归档
 gap_repair_max_pages = 20              # 每群每个风险区间的页数上限，1–1000
-expand_forwards = false                # 仅兼容能按群验证响应的 OneBot get_forward_msg
+expand_forwards = false                # 已兼容 LLBot 的 get_forward_msg（响应不带 group_id 时按请求侧群记录 verified_by='request'）
 forward_max_depth = 3                  # 根转发计为第 1 层，范围 1–5
 forward_max_nodes = 32                 # 每次展开最多归档的节点数，范围 1–64
-forward_max_bytes = 65536              # 每次尝试累计响应数据字节数，范围 1024–262144
+forward_max_bytes = 65536              # 每次尝试累计响应数据字节数（默认 64 KiB，图文节点较多时可能触顶），范围 1024–262144
 forward_timeout_seconds = 5            # 单次尝试含嵌套查询的总预算，范围 1–30
