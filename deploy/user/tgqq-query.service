@@ -1,0 +1,20 @@
+[Unit]
+Description=QQ–TG 归档桥：只读查询服务（Unix socket，仅本机同 UID）
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/postyizhan/code/qq-tg-bridge-oss
+Environment=HOME=/home/postyizhan
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+# 归档根 0700，socket 目录单独 0700 且不在归档内
+ExecStart=/home/postyizhan/.local/share/tgqq/venv/bin/python -B /home/postyizhan/code/qq-tg-bridge-oss/archive_query.py --socket /home/postyizhan/.local/state/tgqq/query/query.sock serve --archive-root /home/postyizhan/.local/state/tgqq/archive
+Restart=always
+RestartSec=5
+# 查询服务用 SIGINT 正常退出（见 deploy/README.md）
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

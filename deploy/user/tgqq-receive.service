@@ -1,0 +1,21 @@
+[Unit]
+Description=QQ–TG 归档桥：QQ 接收器（唯一 SQLite 写者）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/postyizhan/code/qq-tg-bridge-oss
+Environment=HOME=/home/postyizhan
+Environment=PYTHONUNBUFFERED=1
+# 归档与 socket 都必须不可被组/他人写，否则归档层会拒绝读取
+UMask=0077
+ExecStart=/home/postyizhan/.local/share/tgqq/venv/bin/python -B /home/postyizhan/code/qq-tg-bridge-oss/split_bridge.py receive /home/postyizhan/.config/tgqq/bridge.toml
+Restart=always
+RestartSec=5
+# 接收器用 SIGTERM 正常退出（见 deploy/README.md）
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
