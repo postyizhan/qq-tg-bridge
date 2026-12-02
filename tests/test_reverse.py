@@ -514,6 +514,58 @@ class ReverseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.reverse.request(close)["job"]["state"], "closed")
         self.assertIsNone(self.store.msg_map_by_tg(CHAT, 31))
 
+    async def test_duplicate_message_id_confirms_without_pausing_the_group(self):
+        # LLBot 连续发送时偶尔把上一条的 message_id 再回一次；此时消息本身已发出，
+        # 不能因为 id 撞车把整个群的反向闸门暂停。
+        self.store.set_msg_map(GROUP, 252357961, CHAT, 20, None, relation="anchor")
+        self.queue(31)
+        self.onebot.call.return_value = sent(252357961)
+        self.assertTrue(await self.reverse.step(GROUP))
+        job = self.jobs()[0]
+        self.assertEqual((job["state"], job["reason"], job["qq_message_id"]),
+                         ("confirmed", "mapping_conflict", None))
+        gate = self.store.db.execute(
+            "SELECT paused_reason FROM qq_reverse_groups WHERE group_id = ?", (GROUP,)).fetchone()
+        self.assertIsNone(gate["paused_reason"])
+        self.assertIsNone(self.store.msg_map_by_tg(CHAT, 31))
+
+    async def test_negative_message_id_confirms_without_pausing_the_group(self):
+        # LLBot 对群消息常返回负 id（QQ 内部 int64），旧表约束让这种发送只能落成 uncertain。
+        self.queue(31)
+        self.onebot.call.return_value = sent(-1257325342)
+        self.assertTrue(await self.reverse.step(GROUP))
+        job = self.jobs()[0]
+        self.assertEqual((job["state"], job["qq_message_id"]), ("confirmed", None))
+        self.assertIsNone(self.store.db.execute(
+            "SELECT paused_reason FROM qq_reverse_groups WHERE group_id = ?", (GROUP,)).fetchone()["paused_reason"])
+        self.assertIsNone(self.store.msg_map_by_tg(CHAT, 31))
+
+    def test_legacy_jobs_check_is_rebuilt_and_rows_survive(self):
+        self.queue(31)
+        legacy = next(statement for statement in reverse._SCHEMA.split(";")
+                      if "CREATE TABLE IF NOT EXISTS qq_reverse_jobs" in statement)
+        legacy = legacy.replace("CHECK (state = 'confirmed' OR qq_message_id IS NULL),",
+                                "CHECK ((state = 'confirmed') = (qq_message_id IS NOT NULL)),")
+        legacy = legacy.replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE")
+        with self.store.transaction():
+            rows = [dict(row) for row in self.store.db.execute("SELECT * FROM qq_reverse_jobs")]
+            self.store.db.execute("DROP TABLE qq_reverse_jobs")
+            self.store.db.execute(legacy)
+            for row in rows:
+                self.store.db.execute(
+                    f"INSERT INTO qq_reverse_jobs ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                    tuple(row.values()))
+        self.assertIn("qq_message_id IS NOT NULL)",
+                      self.store.db.execute(
+                          "SELECT sql FROM sqlite_master WHERE name = 'qq_reverse_jobs'").fetchone()[0])
+        self.open()
+        rebuilt = self.store.db.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'qq_reverse_jobs'").fetchone()[0]
+        self.assertNotIn("(state = 'confirmed') = ", rebuilt)
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.store.db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'qq_reverse_one_inflight'").fetchone()[0], 1)
+
     async def test_one_operator_retry_for_known_throttle_exhaustion(self):
         self.open(config(outbox={"max_retry": 0}))
         self.queue(31)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import sqlite3
 import unicodedata
 from collections import Counter
@@ -24,6 +25,7 @@ FRESH_MS = 24 * 60 * 60 * 1000
 # Telegram keeps updates for up to 24 hours and can reset IDs after a week.
 OFFSET_TTL_MS = 2 * FRESH_MS
 STATUS_LIMIT = 16
+LOG = logging.getLogger("reverse")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tg_reverse_poll (
@@ -75,7 +77,9 @@ CREATE TABLE IF NOT EXISTS qq_reverse_jobs (
     revision INTEGER NOT NULL DEFAULT 0,
     qq_message_id INTEGER,
     UNIQUE (tg_chat_id, tg_message_id),
-    CHECK ((state = 'confirmed') = (qq_message_id IS NOT NULL)),
+    -- LLBot 对群消息会返回负的 message_id（QQ 内部 int64），这种 id 无法存进来，
+    -- 所以 confirmed 允许没有 qq_message_id；其他状态一律不带 id。
+    CHECK (state = 'confirmed' OR qq_message_id IS NULL),
     CHECK (qq_message_id IS NULL OR qq_message_id > 0)
 );
 CREATE INDEX IF NOT EXISTS qq_reverse_ready ON qq_reverse_jobs(group_id, state, id);
@@ -221,6 +225,7 @@ class ReverseDelivery:
     def _setup(self):
         now = self.clock()
         with self.store.transaction():
+            self._upgrade_jobs_check()
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
                     self.db.execute(statement)
@@ -228,6 +233,25 @@ class ReverseDelivery:
                 self._reconcile_policies(now)
             for job in self.db.execute("SELECT * FROM qq_reverse_jobs WHERE state = 'sending'").fetchall():
                 self._record(job, "uncertain", "collector_restart", now)
+
+    def _upgrade_jobs_check(self):
+        """把旧版 qq_reverse_jobs 的「confirmed 必须有 id」约束换成允许空 id。
+
+        LLBot 会给群消息返回负的 message_id（QQ 内部 int64），旧约束让这类发送
+        只能落成 uncertain，进而暂停整个群的回传。SQLite 改不了 CHECK，只能重建表。
+        """
+        row = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'qq_reverse_jobs'").fetchone()
+        if row is None or "qq_message_id IS NOT NULL)" not in (row["sql"] or ""):
+            return
+        ddl = next(statement for statement in _SCHEMA.split(";")
+                   if "CREATE TABLE IF NOT EXISTS qq_reverse_jobs" in statement)
+        self.db.execute(ddl.replace("CREATE TABLE IF NOT EXISTS qq_reverse_jobs",
+                                    "CREATE TABLE qq_reverse_jobs_rebuilt"))
+        self.db.execute("INSERT INTO qq_reverse_jobs_rebuilt SELECT * FROM qq_reverse_jobs")
+        self.db.execute("DROP TABLE qq_reverse_jobs")
+        self.db.execute("ALTER TABLE qq_reverse_jobs_rebuilt RENAME TO qq_reverse_jobs")
+        LOG.warning("qq_reverse_jobs 已重建：confirmed 允许没有 qq_message_id")
 
     def _reconcile_policies(self, now):
         saved = dict(self.db.execute("SELECT group_id, policy FROM tg_reverse_routes"))
@@ -477,13 +501,28 @@ class ReverseDelivery:
         except (OSError, aiohttp.ClientError, RuntimeError):
             self._finish(job, "uncertain", "qq_transport")
         else:
+            if isinstance(reply, dict):
+                raw = reply.get("data")
+                data = raw if isinstance(raw, dict) else {}
+                LOG.info("send_group_msg 返回 job=%s group=%s status=%s retcode=%s message_id=%s",
+                         job["id"], group, reply.get("status"), reply.get("retcode"), data.get("message_id"))
+                if LOG.isEnabledFor(logging.DEBUG):
+                    LOG.debug("send_group_msg 原文 job=%s group=%s %s", job["id"], group,
+                              json.dumps(reply, ensure_ascii=False)[:1200])
+            else:
+                LOG.warning("send_group_msg 返回非对象 job=%s group=%s %r", job["id"], group, reply)
             state, reason, message_id = _qq_result(reply, group)
             try:
                 self._finish(job, state, reason, message_id)
             except sqlite3.IntegrityError:
                 if state != "confirmed":
                     raise
-                self._finish(job, "uncertain", "mapping_not_committed")
+                # LLBot 偶尔在连续发送时把上一条的 message_id 又回一次（实测 06:17 连续两条，
+                # 第二条返回了第一条的 id）。此时发送本身已 retcode 0，消息也确实进了群，
+                # 只是拿不到它自己的 id；按「已确认但无映射」落库，不能因为 id 撞车把整组暂停。
+                LOG.warning("message_id %s 与既有 scene 冲突，job=%s group=%s 记为 confirmed（无映射）",
+                            message_id, job["id"], group)
+                self._finish(job, "confirmed", "mapping_conflict")
         return True
 
     def _finish(self, job, state, reason, message_id=None):
