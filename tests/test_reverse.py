@@ -516,7 +516,7 @@ class ReverseTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_duplicate_message_id_confirms_without_pausing_the_group(self):
         # LLBot 连续发送时偶尔把上一条的 message_id 再回一次；此时消息本身已发出，
-        # 不能因为 id 撞车把整个群的反向闸门暂停。
+        # 不能因为 id 撞车把整个群的反向闸门暂停，也不能改掉既有 scene。
         self.store.set_msg_map(GROUP, 252357961, CHAT, 20, None, relation="anchor")
         self.queue(31)
         self.onebot.call.return_value = sent(252357961)
@@ -528,20 +528,36 @@ class ReverseTest(unittest.IsolatedAsyncioTestCase):
             "SELECT paused_reason FROM qq_reverse_groups WHERE group_id = ?", (GROUP,)).fetchone()
         self.assertIsNone(gate["paused_reason"])
         self.assertIsNone(self.store.msg_map_by_tg(CHAT, 31))
+        kept = self.store.msg_map_by_tg(CHAT, 20)
+        self.assertEqual((kept["qq_message_id"], kept["relation"]), (252357961, "anchor"))
 
     async def test_negative_message_id_confirms_without_pausing_the_group(self):
         # LLBot 对群消息常返回负 id（QQ 内部 int64），旧表约束让这种发送只能落成 uncertain。
-        self.queue(31)
+        self.queue(31, 32)
         self.onebot.call.return_value = sent(-1257325342)
         self.assertTrue(await self.reverse.step(GROUP))
         job = self.jobs()[0]
-        self.assertEqual((job["state"], job["qq_message_id"]), ("confirmed", None))
+        self.assertEqual((job["state"], job["reason"], job["qq_message_id"]), ("confirmed", None, None))
         self.assertIsNone(self.store.db.execute(
             "SELECT paused_reason FROM qq_reverse_groups WHERE group_id = ?", (GROUP,)).fetchone()["paused_reason"])
         self.assertIsNone(self.store.msg_map_by_tg(CHAT, 31))
+        self.now += 6000
+        self.onebot.call.return_value = sent(414141)
+        self.assertTrue(await self.reverse.step(GROUP))
+        self.assertEqual([j["state"] for j in self.jobs()], ["confirmed", "confirmed"])
 
-    def test_legacy_jobs_check_is_rebuilt_and_rows_survive(self):
+    async def test_oversized_message_id_is_unverified_instead_of_overflowing(self):
+        # 超过 int64 的 id 绑参会抛 OverflowError，绕过所有 sqlite 异常处理把整组投递打死。
         self.queue(31)
+        self.onebot.call.return_value = sent(2 ** 63)
+        self.assertTrue(await self.reverse.step(GROUP))
+        job = self.jobs()[0]
+        self.assertEqual((job["state"], job["reason"]), ("uncertain", "qq_unverified_response"))
+
+    async def test_legacy_jobs_check_is_rebuilt_and_rows_survive(self):
+        self.queue(31, 32)
+        self.onebot.call.return_value = sent(414141)
+        await self.reverse.step(GROUP)
         legacy = next(statement for statement in reverse._SCHEMA.split(";")
                       if "CREATE TABLE IF NOT EXISTS qq_reverse_jobs" in statement)
         legacy = legacy.replace("CHECK (state = 'confirmed' OR qq_message_id IS NULL),",
@@ -555,16 +571,37 @@ class ReverseTest(unittest.IsolatedAsyncioTestCase):
                 self.store.db.execute(
                     f"INSERT INTO qq_reverse_jobs ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
                     tuple(row.values()))
-        self.assertIn("qq_message_id IS NOT NULL)",
+        self.assertIn("(state = 'confirmed') = ",
                       self.store.db.execute(
                           "SELECT sql FROM sqlite_master WHERE name = 'qq_reverse_jobs'").fetchone()[0])
         self.open()
         rebuilt = self.store.db.execute(
             "SELECT sql FROM sqlite_master WHERE name = 'qq_reverse_jobs'").fetchone()[0]
         self.assertNotIn("(state = 'confirmed') = ", rebuilt)
-        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual([j["id"] for j in self.jobs()], [1, 2])
+        self.assertEqual((self.jobs()[0]["state"], self.jobs()[0]["qq_message_id"]), ("confirmed", 414141))
         self.assertEqual(self.store.db.execute(
-            "SELECT count(*) FROM sqlite_master WHERE name = 'qq_reverse_one_inflight'").fetchone()[0], 1)
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'qq_reverse_jobs'"
+        ).fetchone()[0], 5)
+        # 第二次启动不得再重建
+        self.open()
+        self.assertNotIn("qq_reverse_jobs_rebuilt",
+                         [row[0] for row in self.store.db.execute(
+                             "SELECT name FROM sqlite_master WHERE type = 'table'")])
+
+    def test_legacy_rebuild_on_empty_table(self):
+        legacy = next(statement for statement in reverse._SCHEMA.split(";")
+                      if "CREATE TABLE IF NOT EXISTS qq_reverse_jobs" in statement)
+        legacy = legacy.replace("CHECK (state = 'confirmed' OR qq_message_id IS NULL),",
+                                "CHECK ((state = 'confirmed') = (qq_message_id IS NOT NULL)),")
+        legacy = legacy.replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE")
+        with self.store.transaction():
+            self.store.db.execute("DROP TABLE qq_reverse_jobs")
+            self.store.db.execute(legacy)
+        self.open()
+        self.assertEqual(self.jobs(), [])
+        self.assertNotIn("(state = 'confirmed') = ", self.store.db.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'qq_reverse_jobs'").fetchone()[0])
 
     async def test_one_operator_retry_for_known_throttle_exhaustion(self):
         self.open(config(outbox={"max_retry": 0}))

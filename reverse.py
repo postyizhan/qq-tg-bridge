@@ -92,6 +92,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS qq_reverse_one_inflight ON qq_reverse_jobs(gro
 class ReverseError(ValueError):
     """A fixed error code safe for the private protocol."""
 
+# 旧版 qq_reverse_jobs 的 CHECK，用于在 _setup() 里识别需要重建的表（空白已归一）。
+_LEGACY_JOBS_CHECK = "CHECK ((state = 'confirmed') = (qq_message_id IS NOT NULL))"
+
 
 def settings_problem(cfg: Config) -> str | None:
     if type(cfg.split_tg_to_qq) is not bool:
@@ -182,6 +185,11 @@ def _links(message):
     return links
 
 
+def _brief(value, limit=80):
+    """日志用：repr 后截断，对端回显里的换行不会变成伪造的 journald 行。"""
+    return repr(value)[:limit]
+
+
 def _qq_result(reply, group):
     if isinstance(reply, dict) and type(reply.get("retcode")) is int:
         status, code = reply.get("status"), reply["retcode"]
@@ -192,10 +200,10 @@ def _qq_result(reply, group):
                 return "uncertain", "qq_unverified_response", None
         if status == "ok" and code == 0 and isinstance(data, dict):
             message_id = data.get("message_id")
-            # LLBot 的群消息 id 可能是负数（QQ 内部 int64，实测 -911480163），
-            # qq_reverse_jobs.qq_message_id 只允许正数，所以负 id 记为已确认但不落 id，
-            # 不去为了存它而放宽表约束（那样会连旧归档的语义一起改）。
-            if type(message_id) is int and message_id != 0:
+            # LLBot 的群消息 id 是 QQ 内部 int64（实测 -911480163、251690366 两种符号都有）：
+            # 负 id 记为已确认但不落库（qq_message_id 只收正数），超出 int64 的值直接当不可信，
+            # 否则绑参时会抛 OverflowError，绕过所有 sqlite 异常处理把整组投递打死。
+            if type(message_id) is int and message_id != 0 and -(MAX_INT + 1) <= message_id <= MAX_INT:
                 return "confirmed", None, message_id if message_id > 0 else None
         if status == "failed" and (data is None or isinstance(data, dict) and "message_id" not in data):
             if code == 429:
@@ -224,8 +232,9 @@ class ReverseDelivery:
 
     def _setup(self):
         now = self.clock()
+        rebuilt = False
         with self.store.transaction():
-            self._upgrade_jobs_check()
+            rebuilt = self._upgrade_jobs_check()
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
                     self.db.execute(statement)
@@ -233,6 +242,8 @@ class ReverseDelivery:
                 self._reconcile_policies(now)
             for job in self.db.execute("SELECT * FROM qq_reverse_jobs WHERE state = 'sending'").fetchall():
                 self._record(job, "uncertain", "collector_restart", now)
+        if rebuilt:
+            LOG.warning("qq_reverse_jobs 已重建：confirmed 允许没有 qq_message_id")
 
     def _upgrade_jobs_check(self):
         """把旧版 qq_reverse_jobs 的「confirmed 必须有 id」约束换成允许空 id。
@@ -242,16 +253,19 @@ class ReverseDelivery:
         """
         row = self.db.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'qq_reverse_jobs'").fetchone()
-        if row is None or "qq_message_id IS NOT NULL)" not in (row["sql"] or ""):
-            return
+        legacy = " ".join((row["sql"] or "").split()) if row is not None else ""
+        if _LEGACY_JOBS_CHECK not in legacy:
+            return False
+        columns = [info[1] for info in self.db.execute("PRAGMA table_info(qq_reverse_jobs)")]
         ddl = next(statement for statement in _SCHEMA.split(";")
                    if "CREATE TABLE IF NOT EXISTS qq_reverse_jobs" in statement)
         self.db.execute(ddl.replace("CREATE TABLE IF NOT EXISTS qq_reverse_jobs",
                                     "CREATE TABLE qq_reverse_jobs_rebuilt"))
-        self.db.execute("INSERT INTO qq_reverse_jobs_rebuilt SELECT * FROM qq_reverse_jobs")
+        listed = ", ".join(columns)
+        self.db.execute(f"INSERT INTO qq_reverse_jobs_rebuilt ({listed}) SELECT {listed} FROM qq_reverse_jobs")
         self.db.execute("DROP TABLE qq_reverse_jobs")
         self.db.execute("ALTER TABLE qq_reverse_jobs_rebuilt RENAME TO qq_reverse_jobs")
-        LOG.warning("qq_reverse_jobs 已重建：confirmed 允许没有 qq_message_id")
+        return True
 
     def _reconcile_policies(self, now):
         saved = dict(self.db.execute("SELECT group_id, policy FROM tg_reverse_routes"))
@@ -504,25 +518,22 @@ class ReverseDelivery:
             if isinstance(reply, dict):
                 raw = reply.get("data")
                 data = raw if isinstance(raw, dict) else {}
-                LOG.info("send_group_msg 返回 job=%s group=%s status=%s retcode=%s message_id=%s",
-                         job["id"], group, reply.get("status"), reply.get("retcode"), data.get("message_id"))
+                LOG.info("send_group_msg 返回 job=%s group=%s status=%s retcode=%s message_id=%s data=%s",
+                         job["id"], group, _brief(reply.get("status")), _brief(reply.get("retcode")),
+                         _brief(data.get("message_id")), type(raw).__name__)
                 if LOG.isEnabledFor(logging.DEBUG):
                     LOG.debug("send_group_msg 原文 job=%s group=%s %s", job["id"], group,
                               json.dumps(reply, ensure_ascii=False)[:1200])
             else:
-                LOG.warning("send_group_msg 返回非对象 job=%s group=%s %r", job["id"], group, reply)
+                LOG.warning("send_group_msg 返回非对象 job=%s group=%s %s", job["id"], group, _brief(reply, 400))
             state, reason, message_id = _qq_result(reply, group)
             try:
                 self._finish(job, state, reason, message_id)
-            except sqlite3.IntegrityError:
-                if state != "confirmed":
-                    raise
-                # LLBot 偶尔在连续发送时把上一条的 message_id 又回一次（实测 06:17 连续两条，
-                # 第二条返回了第一条的 id）。此时发送本身已 retcode 0，消息也确实进了群，
-                # 只是拿不到它自己的 id；按「已确认但无映射」落库，不能因为 id 撞车把整组暂停。
-                LOG.warning("message_id %s 与既有 scene 冲突，job=%s group=%s 记为 confirmed（无映射）",
-                            message_id, job["id"], group)
-                self._finish(job, "confirmed", "mapping_conflict")
+            except sqlite3.IntegrityError as exc:
+                # 单写者模型下这属于不变量被破坏（revision 被改、触发器拒绝等）：宁可让进程
+                # 由 systemd 重启，也不要吞掉之后把状态记错；job 停在 sending 会继续占住该组。
+                LOG.error("落库失败 job=%s group=%s：%s", job["id"], group, exc)
+                raise
         return True
 
     def _finish(self, job, state, reason, message_id=None):
@@ -531,10 +542,24 @@ class ReverseDelivery:
             if state == "confirmed" and message_id is not None:
                 if self.db.execute("SELECT 1 FROM msg_map WHERE group_id = ? AND qq_message_id = ?",
                                    (job["group_id"], message_id)).fetchone() is not None:
-                    raise sqlite3.IntegrityError("QQ mapping conflicts with an existing scene")
-                self.store.set_msg_map(job["group_id"], message_id, job["tg_chat_id"], job["tg_message_id"],
-                                       job["tg_topic_id"] or None, relation="reverse")
+                    # LLBot 连续发送时偶尔把上一条的 message_id 再回一次（实测 06:17 两条连发，
+                    # 第二条返回了第一条的 id）。发送本身 retcode 0、消息也确实进了群，
+                    # 只是拿不到它自己的 id：按「已确认但无映射」落库，不暂停整组。
+                    LOG.warning("message_id %s 已属于既有 scene，job=%s group=%s 记为 confirmed（无映射）",
+                                message_id, job["id"], job["group_id"])
+                    reason, message_id = "mapping_conflict", None
+                else:
+                    self.store.set_msg_map(job["group_id"], message_id, job["tg_chat_id"], job["tg_message_id"],
+                                           job["tg_topic_id"] or None, relation="reverse")
             self._record(job, state, reason, now, message_id)
+            if reason == "mapping_conflict":
+                recent = self.db.execute("""
+                    SELECT state, reason FROM qq_reverse_jobs WHERE group_id = ? ORDER BY id DESC LIMIT 3
+                """, (job["group_id"],)).fetchall()
+                if len(recent) == 3 and all(
+                        (row["state"], row["reason"]) == ("confirmed", "mapping_conflict") for row in recent):
+                    LOG.error("连续 3 条 mapping_conflict（group=%s）：LLBot 可能在复用旧 message_id，"
+                              "这几条可能并未真正进群，请核对最近三条", job["group_id"])
 
     def _record(self, job, state, reason, now, message_id=None):
         attempts, throttles = job["attempts"], job["throttle_count"]
@@ -597,11 +622,24 @@ class ReverseDelivery:
         jobs = self.db.execute("""
             SELECT id FROM qq_reverse_jobs WHERE (? IS NULL OR group_id = ?) ORDER BY id DESC LIMIT ?
         """, (group, group, STATUS_LIMIT)).fetchall()
+        unmapped = self.db.execute("""
+            SELECT count(*) FROM qq_reverse_jobs
+            WHERE state = 'confirmed' AND reason = 'mapping_conflict' AND (? IS NULL OR group_id = ?)
+        """, (group, group)).fetchone()[0]
+        streak = 0
+        for row in self.db.execute("""
+                SELECT state, reason FROM qq_reverse_jobs WHERE (? IS NULL OR group_id = ?)
+                ORDER BY id DESC LIMIT ?
+        """, (group, group, 3)).fetchall():
+            if (row["state"], row["reason"]) != ("confirmed", "mapping_conflict"):
+                break
+            streak += 1
         return {"active": bool(self.groups) if group is None else group in self.groups,
                 "bot_id": self.store.egress.bot(), "configured_bot_id": self.cfg.tg_bot_id,
                 "qq_available": self.onebot.send_available if self.groups else None,
                 "poll": dict(poll) if poll is not None else None, "gate": dict(gate) if gate is not None else None,
                 "counts": {row["state"]: row["total"] for row in counts},
+                "unmapped": {"total": unmapped, "consecutive": streak},
                 "recent": [self._status_job(row["id"]) for row in jobs]}
 
     def _operate(self, op, request):
