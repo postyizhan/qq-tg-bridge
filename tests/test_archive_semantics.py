@@ -1397,9 +1397,6 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
                 "message_type": "private",
                 "messages": [{"content": [segment("text", text="leak_data_private")]}],
             }}),
-            (174, "unverified_group", {"status": "ok", "retcode": 0, "data": {
-                "messages": [{"content": [segment("text", text="leak_row_private")], "message_type": "private"}],
-            }}),
             (175, "unverified_group", {"status": "ok", "retcode": 0, "data": {
                 "messages": [{"content": [segment("text", text="leak_bad_post_type")], "post_type": "notice"}],
             }}),
@@ -1430,10 +1427,43 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary_count, 0)
         for leaked in (
             "leak_chat_id", "leak_peer_id", "leak_data_chat_id", "leak_data_private",
-            "leak_row_private", "leak_bad_post_type", "leak_data_none_group",
+            "leak_bad_post_type", "leak_data_none_group",
             "leak_row_none_group", "leak_content_wrong_group",
         ):
             self.assertEqual(self.query("search", query=leaked)["results"], [])
+
+    async def test_forward_accepts_private_nodes_and_keeps_other_scopes_rejected(self):
+        """私聊来源的节点是常见用法（把一段私聊合并转发进群），应展开；其它作用域仍拒。"""
+        private_node = {"content": [segment("text", text="private chat node")],
+                        "sender": {"nickname": "驿站忆行", "user_id": MEMBER},
+                        "message_type": "private"}
+        self.onebot.call.side_effect = [
+            {"status": "ok", "retcode": 0, "data": {"messages": [private_node]}},
+        ]
+        await self.message(180, segment("forward", id="private_ok"))
+        self.assertTrue(await self.bridge._forward_next())
+        fwd, = self.get(180)["forwards"]
+        self.assertEqual((fwd["state"], fwd["verified_by"]), ("expanded", "request"))
+        self.assertEqual(len(fwd["nodes"]), 1)
+        self.assertIn("private chat node", fwd["nodes"][0]["body"])
+
+        rejected = (
+            (181, {"content": [segment("text", text="x181")], "message_type": "private",
+                   "group_id": GROUP}),
+            (182, {"content": [segment("text", text="x182")], "message_type": "private",
+                   "chat_id": GROUP}),
+            (183, {"content": [segment("text", text="x183")], "message_type": "guild"}),
+        )
+        for msg_id, row in rejected:
+            with self.subTest(msg_id=msg_id):
+                self.onebot.call.side_effect = [
+                    {"status": "ok", "retcode": 0, "data": {"messages": [row]}},
+                ]
+                await self.message(msg_id, segment("forward", id=f"private_{msg_id}"))
+                self.assertTrue(await self.bridge._forward_next())
+                fwd, = self.get(msg_id)["forwards"]
+                self.assertEqual(fwd["reason"], "unverified_group")
+                self.assertEqual(fwd["nodes"], [])
 
     async def test_forward_sender_nickname_is_excluded_from_search(self):
         self.onebot.call.side_effect = [

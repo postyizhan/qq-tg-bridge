@@ -412,6 +412,22 @@ def _scope(data, group):
             and ("group_id" not in data or qq_id(data["group_id"]) == group))
 
 
+def _node_scope(row, group):
+    """转发节点的作用域校验。
+
+    节点可以来自群聊，也可以来自私聊——把一段私聊合并转发进群是常见用法，
+    内容已经由转发者公开到本群，归档它不额外扩大可见范围。其余情形一律拒绝：
+    显式指向别的群、出现其它会话作用域键、未知的 message_type。
+    """
+    if not _OTHER_SCOPES.isdisjoint(row):
+        return False
+    kind = row.get("message_type", "group")
+    if kind == "group":
+        return "group_id" not in row or qq_id(row["group_id"]) == group
+    return kind == "private" and "group_id" not in row
+
+
+
 def content_text(kind, data):
     if kind in _CARDS:
         label = "[富卡片]"
@@ -600,7 +616,7 @@ def _forward_page(reply, group, token, remaining):
     parsed = []
     for row in rows:
         segments = _forward_segments(row)
-        if not _scope(row, group) or row.get("post_type", "message") != "message":
+        if not _node_scope(row, group) or row.get("post_type", "message") != "message":
             raise ForwardError("unverified_group")
         parsed.append((row, segments))
     return parsed, size, ("response" if has_group else "request")
