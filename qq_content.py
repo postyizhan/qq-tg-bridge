@@ -40,9 +40,9 @@ _LABELS = {"reply": "[引用]", "forward": "[合并转发]"}
 _SPECIAL_CQ = re.compile(r"\[CQ:(reply|forward|json|xml|share|card|rich|rich_card|app|miniapp|contact|music|location)"
                          r"(?=[,\]]|$)", re.IGNORECASE)
 _HUMAN_TEXT_CQ = re.compile(_SPECIAL_CQ.pattern + "|" + qq_media._CQ_MEDIA.pattern, re.IGNORECASE)
-_CQ_REFERENCE = re.compile(r"\[CQ:(?:reply,id=-?[0-9]{1,19}|forward,id=(?!/)[A-Za-z0-9_+/=-]{1,160})\]", re.IGNORECASE)
+_CQ_REFERENCE = re.compile(r"\[CQ:(?:reply,id=-?[0-9]{1,19}|forward,id=([A-Za-z0-9_+/=-]{1,160}))\]", re.IGNORECASE)
 _KIND = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-_TOKEN = re.compile(r"[A-Za-z0-9_+/=-]{1,160}")
+_TOKEN = re.compile(r"[A-Za-z0-9_+/-]{1,160}={0,2}")
 _ID = re.compile(r"-?(?:0|[1-9][0-9]{0,18})")
 # Bound each probe even when a dot or hyphen can start another candidate.
 _HOST_LABELS = r"(?:[a-z0-9-]{1,63}+\.){1,126}"
@@ -90,10 +90,10 @@ def qq_time(value):
 
 
 def forward_token(value):
-    if not isinstance(value, str) or not _TOKEN.fullmatch(value):
+    if not isinstance(value, str) or len(value) > 160 or not _TOKEN.fullmatch(value):
         return None
-    # 绝对路径形状（全小写/数字/连字符）不是转发标识；真实 Base64 令牌必然混有大写或 +/=
-    if value.startswith("/") and not any(ch.isupper() or ch in "+=" for ch in value):
+    # 绝对路径形状（双斜杠开头，或以 `/` 开头且不含大写、`+`、`=`）不是转发标识
+    if value.startswith("//") or (value.startswith("/") and not any(ch.isupper() or ch in "+=" for ch in value)):
         return None
     return value
 
@@ -296,7 +296,9 @@ def _without_cq(value):
         end = match.end()
         if value[end:end + 1] == "]":
             position = end + 1
-        elif reference := _CQ_REFERENCE.match(value, match.start()):
+        elif (reference := _CQ_REFERENCE.match(value, match.start())) and (
+            reference[1] is None or forward_token(reference[1]) is not None
+        ):
             position = reference.end()
         else:
             # An unknown CQ payload can contain literal closing brackets.
@@ -521,16 +523,28 @@ class ForwardError(ValueError):
         self.retryable = retryable
 
 
+def _same_value(left, right):
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_value(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_value(left[k], right[k]) for k in left)
+    return left == right
+
+
 def _forward_segments(row):
     if not isinstance(row, dict):
         raise ForwardError("unsupported_format")
     has_message, has_content = "message" in row, "content" in row
-    if has_message == has_content:
+    if not has_message and not has_content:
         raise ForwardError("unsupported_format")
     if "message_format" in row and row["message_format"] != "array":
         raise ForwardError("unsupported_format")
     segments = row["message"] if has_message else row["content"]
     if not isinstance(segments, list) or len(segments) > 128:
+        raise ForwardError("unsupported_format")
+    if has_message and has_content and not _same_value(segments, row["content"]):
         raise ForwardError("unsupported_format")
     return segments
 
@@ -680,10 +694,6 @@ class ForwardExpansion:
             self.retry = code
         if parent is not None and self.nodes[parent].reason is None:
             self.nodes[parent].reason = code
-
-    @property
-    def truncated(self):
-        return self.reason is not None or len(self.nodes) < self.expected_nodes
 
     @property
     def state(self):

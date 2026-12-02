@@ -74,7 +74,7 @@ _SCHEMA = (
         reason TEXT,
         capability TEXT NOT NULL DEFAULT 'unknown' CHECK (capability IN ('unknown', 'supported', 'unsupported')),
         attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-        verified_by TEXT,
+        verified_by TEXT CHECK (verified_by IS NULL OR verified_by IN ('response', 'request')),
         UNIQUE (message_id, ordinal)
     )""",
     """CREATE TABLE IF NOT EXISTS qq_forward_nodes (
@@ -171,11 +171,15 @@ class ArchiveRelations:
         with self.store.transaction():
             for statement in _SCHEMA:
                 self.db.execute(statement)
-            for table, column in (("qq_forwards", "verified_by"), ("qq_forward_nodes", "sender_label")):
+            for table, column, definition in (
+                ("qq_forwards", "verified_by",
+                 "TEXT CHECK (verified_by IS NULL OR verified_by IN ('response', 'request'))"),
+                ("qq_forward_nodes", "sender_label", "TEXT"),
+            ):
                 if not self.db.execute(
                     f"SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?", (column,)
                 ).fetchone():
-                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def confirmed_anchor(self, group, qq_id, target):
         return self.db.execute("SELECT mm.*, m.archive_key " + CONFIRMED_TG + """

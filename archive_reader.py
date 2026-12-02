@@ -736,9 +736,12 @@ class Archive:
         media = db.execute("SELECT media_id FROM qq_forward_media WHERE node_id = ? ORDER BY media_id LIMIT ?",
                            (node["id"], qq_content.MAX_FORWARD_MEDIA)).fetchall()
         raw_sender = node["sender_label"] if "sender_label" in node.keys() else None
-        sender_label = (visible_text(qq_content.redact_locators(raw_sender[:SENDER_LIMIT + TEXT_LOOKAHEAD], redact),
-                                     SENDER_LIMIT, has_media=bool(media), redact=redact)
-                        if isinstance(raw_sender, str) and raw_sender.strip() else None)
+        sender_label = None
+        if isinstance(raw_sender, str):
+            redacted = qq_content.redact_locators(raw_sender[:SENDER_LIMIT + TEXT_LOOKAHEAD], redact).strip()
+            if redacted:
+                cleaned = visible_text(redacted, SENDER_LIMIT, has_media=bool(media), redact=redact).strip()
+                sender_label = cleaned or None
         return {"archive_id": node["archive_key"], "parent_archive_id": node["parent_key"],
                 "sender_label": sender_label,
                 "body": visible_text(node["body"], qq_content.MAX_NODE_TEXT, has_media=bool(media), redact=redact),

@@ -350,6 +350,7 @@ _FORWARD_PARTIAL_REASONS = {
     "unverified_group": "子转发群校验未通过",
     "unverified_forward": "子转发标识校验未通过",
 }
+_FORWARD_NOTE_REASONS = {"cycle", "repeated_reference"}
 
 
 def _truncate_node_text(text: str, limit: int = qq_content.MAX_NODE_TEXT) -> str:
@@ -374,8 +375,10 @@ def _forward_sender_label(event: dict[str, Any]) -> str | None:
 
 def _forward_partial_notice(reason: str, content: qq_content.ForwardExpansion) -> str:
     detail = _FORWARD_PARTIAL_REASONS.get(reason, reason)
+    if reason in _FORWARD_NOTE_REASONS:
+        return f"（说明：{detail}，{reason}）"
     if reason == "node_limit" and content.expected_nodes > len(content.nodes):
-        return f"（仅部分展开：{detail}，已展开 {len(content.nodes)}/{content.expected_nodes} 条，{reason}）"
+        return f"（仅部分展开：{detail}，已展开 {len(content.nodes)}/至少 {content.expected_nodes} 条，{reason}）"
     return f"（仅部分展开：{detail}，{reason}）"
 
 
@@ -390,31 +393,34 @@ def _build_forward_summary(rendered_lines: list[str], archive_key: str, max_text
     if len(full_text) <= limit:
         return full_text
 
-    overflow_template = f"… 还有 {{count}} 条节点未显示，完整内容见归档 #{archive_key[:8]}"
-    max_overflow = overflow_template.format(count=len(rendered_lines))
+    archive_hint = "已展开内容见归档" if partial_notice else "完整内容见归档"
+    overflow_template = f"… 还有 {{count}} 条节点未显示，{archive_hint} #{archive_key[:8]}"
     partial_cost = (1 + len(partial_notice)) if partial_notice else 0
-    # 尾部提示至少预留 64 字符，确保省略条数与部分展开说明不被静默截断
-    footer_budget = max(64, 1 + len(max_overflow) + partial_cost)
-    body_budget = max(0, limit - len(header) - footer_budget)
 
     shown: list[str] = []
     used = 0
-    for line in rendered_lines:
-        addition = 1 + len(line)
-        if used + addition > body_budget:
-            if not shown and body_budget > 1:
-                shown.append(_truncate_node_text(line, max(len(_NODE_TRUNCATE_SUFFIX), body_budget - 1)))
-            break
-        shown.append(line)
-        used += addition
+    total = len(rendered_lines)
+    for idx, line in enumerate(rendered_lines):
+        rem_after = total - idx - 1
+        overflow_cost = (1 + len(overflow_template.format(count=rem_after))) if rem_after > 0 else 0
+        footer_cost = overflow_cost + partial_cost
+        if len(header) + used + 1 + len(line) + footer_cost <= limit:
+            shown.append(line)
+            used += 1 + len(line)
+            continue
+        if not shown:
+            line_budget = limit - len(header) - footer_cost - 1
+            if line_budget > len(_NODE_TRUNCATE_SUFFIX):
+                shown.append(_truncate_node_text(line, line_budget))
+        break
 
-    remaining = len(rendered_lines) - len(shown)
+    remaining = total - len(shown)
     parts = [header, *shown]
     if remaining > 0:
         parts.append(overflow_template.format(count=remaining))
     if partial_notice:
         parts.append(partial_notice)
-    return "\n".join(parts)[:limit]
+    return "\n".join(parts)
 
 
 def _tagify(text: str) -> str:

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import signal
 import sqlite3
 import tempfile
@@ -15,8 +16,8 @@ from urllib.parse import quote, unquote
 
 from archive_relations import FORWARD_EXPAND
 from archive_reader import Archive, PREVIEW_LIMIT, QueryError, media_metadata
-from bridge import Bridge, Config, Route, _archive_parts
-from qq_content import MAX_NODE_TEXT, _without_cq, forward_token, saved_media_redactor
+from bridge import Bridge, Config, Route, _NODE_TRUNCATE_SUFFIX, _archive_parts, _build_forward_summary, _forward_partial_notice
+from qq_content import ForwardExpansion, MAX_NODE_TEXT, _without_cq, forward_token, saved_media_redactor
 from qq_media import NAME_LIMIT
 from reverse import ReverseDelivery
 from storage import Storage
@@ -302,6 +303,7 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.by_archive_id(child["archive_id"])["body"], child["body"])
         self.assertEqual(parent["sender_label"], "untrusted-inner-sender")
         self.assertNotIn("untrusted-inner-sender", parent["body"])
+        self.assertEqual(self.query("search", query="untrusted-inner-sender")["results"], [])
         for term in ("Synthetic nested headline", "Nested card"):
             match, = self.query("search", query=term)["results"]
             self.assertIn(term.lower(), match["snippet"].lower())
@@ -315,7 +317,8 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.bridge._send_next(GROUP))
         self.assertEqual(self.latest_send()["reply_parameters"], {"message_id": 1001})
         self.assertNotIn("untrusted-inner-sender", self.latest_send()["text"])
-        self.assertIn("cycle", self.latest_send()["text"])
+        self.assertIn("（说明：检测到循环引用，cycle）", self.latest_send()["text"])
+        self.assertNotIn("仅部分展开", self.latest_send()["text"])
         self.assertFalse(await self.bridge._send_next(GROUP))
 
     async def test_literal_multiline_forward_search_also_finds_saved_nodes(self):
@@ -1044,6 +1047,10 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(overflow_summary), min(1600, self.config.max_text))
         self.assertIn(f"条节点未显示，完整内容见归档 #{msg131['archive_id'][:8]}", overflow_summary)
         self.assertIn("… 还有 ", overflow_summary)
+        omitted_match = re.search(r"… 还有 (\d+) 条节点未显示", overflow_summary)
+        self.assertIsNotNone(omitted_match)
+        shown_count = sum(1 for i in range(10) if f"User{i}: N{i:02d}-" in overflow_summary)
+        self.assertEqual(shown_count + int(omitted_match[1]), 10)
 
         # 3) content.reason（node_limit）与 media_limit 均附加部分展开说明
         self.config.archive["forward_max_nodes"] = 2
@@ -1059,7 +1066,7 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         partial_summary = self.latest_send()["text"]
         self.assertIn("node_limit", partial_summary)
         self.assertIn("仅部分展开", partial_summary)
-        self.assertIn("2/5", partial_summary)
+        self.assertIn("已展开 2/至少 5 条", partial_summary)
 
         # media_limit 触发部分展开提示
         self.config.archive["forward_max_nodes"] = 32
@@ -1141,6 +1148,10 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
                 node_cols = {r[0] for r in migrated.db.execute("SELECT name FROM pragma_table_info('qq_forward_nodes')")}
                 self.assertIn("verified_by", fwd_cols)
                 self.assertIn("sender_label", node_cols)
+                # 幂等 ALTER 补上的 verified_by 列也应带 CHECK 约束
+                with self.assertRaises(sqlite3.IntegrityError):
+                    migrated.db.execute("UPDATE qq_forwards SET verified_by = 'invalid'")
+                migrated.db.rollback()
             finally:
                 migrated.close()
         after, _ = Archive(legacy_root)._run(
@@ -1149,6 +1160,312 @@ class ArchiveSemanticsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["message"]["forwards"][0]["nodes"][0]["body"], "legacy node body")
         self.assertIsNone(after["message"]["forwards"][0]["verified_by"])
         self.assertIsNone(after["message"]["forwards"][0]["nodes"][0]["sender_label"])
+
+    async def test_cq_forward_reference_uses_same_token_rules_and_keeps_tail(self):
+        slash_b64 = "/9j/4AAQSkZJRgABAQ=="
+        self.assertEqual(_without_cq(f"x [CQ:forward,id={slash_b64}] tail"), "x [合并转发] tail")
+        self.assertEqual(_without_cq("x [CQ:forward,id=abc==] tail"), "x [合并转发] tail")
+        self.assertEqual(_without_cq("x [CQ:reply,id=-12345] tail"), "x [引用] tail")
+        for bad in ("/etc/passwd", "a=b", "=", "key=value", "//x", "//ABC"):
+            with self.subTest(bad=bad):
+                self.assertEqual(_without_cq(f"x [CQ:forward,id={bad}] tail"), "x [合并转发]")
+        await self.message(150, message=f"before [CQ:forward,id={slash_b64}] after")
+        self.assertEqual(self.get(150)["body"], "before [合并转发] after")
+        await self.message(151, message="before [CQ:forward,id=/etc/passwd] after")
+        self.assertEqual(self.get(151)["body"], "before [合并转发]")
+
+    async def test_forward_token_padding_and_double_slash_restrictions(self):
+        llbot_token = "1wueTDeGaBzu0lxXZYiDdbToVWCFYn8a29F/lO3rcZvuV9q5/3QB2Ev+YYmsOA/q"
+        for good in (llbot_token, "abc==", "abc=", "a" * 158 + "==", "/9j/4AAQSkZJRgABAQ=="):
+            with self.subTest(good=good):
+                self.assertEqual(forward_token(good), good)
+        for bad in (
+            "a=b", "=", "==", "key=value", "a==b", "abc===", "//x", "//ABC", "//A+B=",
+            "a" * 159 + "==", "https://external.invalid/opaque", "../a", "/etc/passwd",
+            "/", "has space", "has\ttab", "foo:bar", "", "a" * 161,
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(forward_token(bad))
+        for msg_id, bad_id in ((152, "key=value"), (153, "="), (154, "//ABC")):
+            await self.message(msg_id, segment("forward", id=bad_id))
+        self.assertFalse(await self.bridge._forward_next())
+        self.onebot.call.assert_not_awaited()
+        for msg_id in (152, 153, 154):
+            self.assertEqual(self.get(msg_id)["forwards"][0]["reason"], "unsupported_reference")
+
+    async def test_forward_dual_message_and_content_fields(self):
+        same_segments = [segment("text", text="identical dual payload")]
+        self.onebot.call.side_effect = [
+            forward_page({"message": same_segments, "content": [segment("text", text="identical dual payload")]}),
+        ]
+        await self.message(155, segment("forward", id="dual_same"))
+        self.assertTrue(await self.bridge._forward_next())
+        fwd, = self.get(155)["forwards"]
+        self.assertEqual(fwd["state"], "expanded")
+        self.assertEqual([n["body"] for n in fwd["nodes"]], ["identical dual payload"])
+
+        invalid_dual = (
+            (156, forward_page({"message": [segment("text", text="a")], "content": [segment("text", text="b")]})),
+            (157, forward_page({"message": [segment("at", qq=1)], "content": [segment("at", qq=True)]})),
+            (158, forward_page({"message": [segment("text", text="x")] * 129,
+                                "content": [segment("text", text="x")] * 129})),
+            (159, forward_page({"message": "not-a-list", "content": "not-a-list"})),
+            (160, forward_page({"sender": {"nickname": "missing-both"}})),
+        )
+        for msg_id, response in invalid_dual:
+            with self.subTest(msg_id=msg_id):
+                self.onebot.call.side_effect = [response]
+                await self.message(msg_id, segment("forward", id=f"dual_bad_{msg_id}"))
+                self.assertTrue(await self.bridge._forward_next())
+                bad_fwd, = self.get(msg_id)["forwards"]
+                self.assertEqual(bad_fwd["reason"], "unsupported_format")
+                self.assertEqual(bad_fwd["nodes"], [])
+
+    async def test_forward_summary_budget_preserves_footer_and_counts(self):
+        archive_key = "abcdef1234567890"
+        unsupported_notice = _forward_partial_notice("unsupported_reference", ForwardExpansion(reason="unsupported_reference"))
+
+        # 1) 小 max_text=84 与 partial_notice 共存：尾部必须完整且不超 84，0 显示 + 2 省略 == 2
+        lines_two = ["N0: " + "A" * 80, "N1: " + "B" * 80]
+        small84 = _build_forward_summary(lines_two, archive_key, 84, partial_notice=unsupported_notice)
+        self.assertLessEqual(len(small84), 84)
+        self.assertTrue(small84.endswith(unsupported_notice))
+        self.assertIn(f"… 还有 2 条节点未显示，已展开内容见归档 #{archive_key[:8]}", small84)
+        self.assertNotIn(_NODE_TRUNCATE_SUFFIX, small84)
+        self.assertNotIn("完整内容见归档", small84)
+
+        # 极小 max_text=40：算法兜底，仍保证尾部提示完整且省略计数正确
+        tiny40 = _build_forward_summary(lines_two, archive_key, 40, partial_notice=unsupported_notice)
+        self.assertTrue(tiny40.endswith(unsupported_notice))
+        self.assertIn(f"… 还有 2 条节点未显示，已展开内容见归档 #{archive_key[:8]}", tiny40)
+        self.assertEqual(sum(1 for tag in ("N0:", "N1:") if tag in tiny40) + 2, 2)
+
+        # 2) 首行超预算：单行且无省略项时不白扣 64 字符，剩余空间回填给正文
+        single_long = _build_forward_summary(["S0: " + "Z" * 200], archive_key, 120)
+        self.assertEqual(len(single_long), 120)
+        self.assertTrue(single_long.endswith(_NODE_TRUNCATE_SUFFIX))
+        self.assertNotIn("条节点未显示", single_long)
+
+        # 首行超预算但可用预算 > 截断后缀长度（多行）：截断首行并计入显示，1 + 2 == 3
+        first_over = _build_forward_summary(["M0: " + "X" * 120, "M1: short", "M2: short"], archive_key, 100)
+        self.assertLessEqual(len(first_over), 100)
+        self.assertIn("M0: ", first_over)
+        self.assertIn(_NODE_TRUNCATE_SUFFIX, first_over)
+        omitted = re.search(r"… 还有 (\d+) 条节点未显示，完整内容见归档 #abcdef12", first_over)
+        self.assertIsNotNone(omitted)
+        shown = sum(1 for tag in ("M0:", "M1:", "M2:") if tag in first_over)
+        self.assertEqual((shown, int(omitted[1])), (1, 2))
+        self.assertEqual(shown + int(omitted[1]), 3)
+
+        # 首行超预算且可用预算 == 截断后缀长度：不显示首行，0 + 2 == 2
+        header_len = len("[合并转发]")
+        overflow1 = f"… 还有 1 条节点未显示，完整内容见归档 #{archive_key[:8]}"
+        exact_suffix_limit = header_len + 1 + len(_NODE_TRUNCATE_SUFFIX) + 1 + len(overflow1)
+        no_trunc = _build_forward_summary(["K0: " + "Y" * 80, "K1: short"], archive_key, exact_suffix_limit)
+        self.assertLessEqual(len(no_trunc), exact_suffix_limit)
+        self.assertNotIn("K0:", no_trunc)
+        self.assertNotIn(_NODE_TRUNCATE_SUFFIX, no_trunc)
+        self.assertIn(f"… 还有 2 条节点未显示，完整内容见归档 #{archive_key[:8]}", no_trunc)
+
+        # 3) 省略提示与 node_limit 部分展开说明共存（端到端）：文案一致、计数准确、使用「至少」
+        self.config.archive["forward_max_nodes"] = 8
+        self.open()
+        self.onebot.call.side_effect = [
+            {"status": "ok", "retcode": 0, "data": {"messages": [
+                {"content": [segment("text", text=f"P{i:02d}-" + "w" * 260)],
+                 "message_format": "array", "message_type": "group"}
+                for i in range(15)
+            ]}},
+        ]
+        await self.message(161, segment("forward", id="overflow_and_limit"))
+        self.assertTrue(await self.bridge._forward_next())
+        msg161 = self.get(161)
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        combo_summary = self.latest_send()["text"]
+        self.assertLessEqual(len(combo_summary), min(1600, self.config.max_text))
+        self.assertNotIn("完整内容见归档", combo_summary)
+        self.assertIn(f"条节点未显示，已展开内容见归档 #{msg161['archive_id'][:8]}", combo_summary)
+        self.assertIn("（仅部分展开：节点数达上限，已展开 8/至少 15 条，node_limit）", combo_summary)
+        combo_omitted = re.search(r"… 还有 (\d+) 条节点未显示", combo_summary)
+        self.assertIsNotNone(combo_omitted)
+        combo_shown = sum(1 for i in range(8) if f"P{i:02d}-" in combo_summary)
+        self.assertEqual(combo_shown + int(combo_omitted[1]), 8)
+
+        # 4) 良性原因 repeated_reference 与 cycle 使用中性「说明：」前缀，不误标「仅部分展开」
+        self.config.archive["forward_max_nodes"] = 32
+        self.open()
+        self.onebot.call.side_effect = [
+            forward_page(
+                node(segment("forward", id="shared_child")),
+                node(segment("forward", id="shared_child")),
+            ),
+            forward_page(node(segment("text", text="shared body"))),
+        ]
+        await self.message(162, segment("forward", id="repeated_root"))
+        self.assertTrue(await self.bridge._forward_next())
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        self.assertTrue(await self.bridge._send_next(GROUP))
+        repeated_summary = self.latest_send()["text"]
+        self.assertIn("（说明：跳过重复引用，repeated_reference）", repeated_summary)
+        self.assertNotIn("仅部分展开", repeated_summary)
+
+        cycle_notice = _forward_partial_notice("cycle", ForwardExpansion(reason="cycle"))
+        self.assertEqual(cycle_notice, "（说明：检测到循环引用，cycle）")
+        rep_overflow = _build_forward_summary(["R0: " + "q" * 80, "R1: " + "r" * 80], archive_key, 120,
+                                              partial_notice=cycle_notice)
+        self.assertLessEqual(len(rep_overflow), 120)
+        self.assertIn(f"已展开内容见归档 #{archive_key[:8]}", rep_overflow)
+        self.assertTrue(rep_overflow.endswith(cycle_notice))
+        rep_omitted = re.search(r"… 还有 (\d+) 条节点未显示", rep_overflow)
+        self.assertIsNotNone(rep_omitted)
+        self.assertEqual(sum(1 for tag in ("R0:", "R1:") if tag in rep_overflow) + int(rep_omitted[1]), 2)
+
+    async def test_forward_verified_by_converges_from_response_root_to_request_child(self):
+        self.onebot.call.side_effect = [
+            forward_page(node(segment("forward", id="child_no_group")), group=GROUP),
+            {"status": "ok", "retcode": 0,
+             "data": {"messages": [{"content": [segment("text", text="child without group_id")],
+                                    "message_format": "array", "message_type": "group"}]}},
+        ]
+        await self.message(163, segment("forward", id="root_with_group"))
+        self.assertTrue(await self.bridge._forward_next())
+        fwd, = self.get(163)["forwards"]
+        self.assertEqual((fwd["state"], fwd["verified_by"]), ("expanded", "request"))
+
+        self.onebot.call.side_effect = [
+            forward_page(node(segment("forward", id="child_with_group")), group=GROUP),
+            forward_page(node(segment("text", text="child with group_id")), group=GROUP),
+        ]
+        await self.message(164, segment("forward", id="root_and_child_response"))
+        self.assertTrue(await self.bridge._forward_next())
+        fwd2, = self.get(164)["forwards"]
+        self.assertEqual((fwd2["state"], fwd2["verified_by"]), ("expanded", "response"))
+
+    async def test_forward_reader_redacts_dirty_sender_label_and_normalizes_empty(self):
+        await self.message(165, segment("forward", id="dirty_sender_fixture"))
+        self.onebot.call.side_effect = [
+            forward_page(
+                node(segment("text", text="node one")),
+                node(segment("text", text="node two")),
+                node(segment("text", text="node three")),
+            ),
+        ]
+        self.assertTrue(await self.bridge._forward_next())
+        fwd, = self.get(165)["forwards"]
+        node_keys = [n["archive_id"] for n in fwd["nodes"]]
+        # 直接往库里写入未脱敏的脏 sender_label 与仅含不可见控制字符的值
+        with self.store.transaction():
+            self.store.db.execute(
+                "UPDATE qq_forward_nodes SET sender_label = ? WHERE archive_key = ?",
+                ("DirtyUser https://evil.invalid/read-secret", node_keys[0]),
+            )
+            self.store.db.execute(
+                "UPDATE qq_forward_nodes SET sender_label = ? WHERE archive_key = ?",
+                ("PathUser /var/private/token", node_keys[1]),
+            )
+            self.store.db.execute(
+                "UPDATE qq_forward_nodes SET sender_label = ? WHERE archive_key = ?",
+                ("\u200b\x01", node_keys[2]),
+            )
+        detail = self.get(165)
+        nodes = detail["forwards"][0]["nodes"]
+        self.assertEqual(nodes[0]["sender_label"], "DirtyUser [链接]")
+        self.assertEqual(nodes[1]["sender_label"], "PathUser [链接]")
+        self.assertIsNone(nodes[2]["sender_label"])
+        direct0 = self.by_archive_id(node_keys[0])
+        direct2 = self.by_archive_id(node_keys[2])
+        self.assertEqual(direct0["sender_label"], "DirtyUser [链接]")
+        self.assertIsNone(direct2["sender_label"])
+        for leak in ("evil.invalid", "read-secret", "/var/private/token"):
+            self.assertNotIn(leak, json.dumps(detail))
+            self.assertNotIn(leak, json.dumps(direct0))
+
+    async def test_forward_refuses_unscoped_and_mismatched_rows_without_group_id(self):
+        cases = (
+            (170, "unverified_group", {"status": "ok", "retcode": 0, "data": {
+                "messages": [{"content": [segment("text", text="leak_chat_id")], "chat_id": GROUP}],
+            }}),
+            (171, "unverified_group", {"status": "ok", "retcode": 0, "data": {
+                "messages": [{"content": [segment("text", text="leak_peer_id")], "peer_id": GROUP}],
+            }}),
+            (172, "unsupported_format", {"status": "ok", "retcode": 0, "data": {
+                "chat_id": GROUP,
+                "messages": [{"content": [segment("text", text="leak_data_chat_id")]}],
+            }}),
+            (173, "unverified_group", {"status": "ok", "retcode": 0, "data": {
+                "message_type": "private",
+                "messages": [{"content": [segment("text", text="leak_data_private")]}],
+            }}),
+            (174, "unverified_group", {"status": "ok", "retcode": 0, "data": {
+                "messages": [{"content": [segment("text", text="leak_row_private")], "message_type": "private"}],
+            }}),
+            (175, "unverified_group", {"status": "ok", "retcode": 0, "data": {
+                "messages": [{"content": [segment("text", text="leak_bad_post_type")], "post_type": "notice"}],
+            }}),
+            (176, "unverified_group", {"status": "ok", "retcode": 0, "data": {
+                "group_id": None,
+                "messages": [{"content": [segment("text", text="leak_data_none_group")]}],
+            }}),
+            (177, "unverified_group", {"status": "ok", "retcode": 0, "data": {
+                "messages": [{"content": [segment("text", text="leak_row_none_group")], "group_id": None}],
+            }}),
+            (178, "unverified_group", {"status": "ok", "retcode": 0, "data": {
+                "messages": [{"content": [segment("text", text="leak_content_wrong_group")], "group_id": GROUP + 1}],
+            }}),
+        )
+        for msg_id, expected_reason, response in cases:
+            with self.subTest(msg_id=msg_id, expected_reason=expected_reason):
+                self.onebot.call.side_effect = [response]
+                await self.message(msg_id, segment("forward", id=f"reject_{msg_id}"))
+                self.assertTrue(await self.bridge._forward_next())
+                fwd, = self.get(msg_id)["forwards"]
+                self.assertEqual(fwd["nodes"], [])
+                self.assertEqual(fwd["reason"], expected_reason)
+                self.assertIn(fwd["state"], ("failed", "unsupported"))
+                summary_count = self.store.db.execute(
+                    "SELECT count(*) FROM outbox WHERE message_id = ? AND kind = 'send_part'",
+                    (self.store.message_by_qq(GROUP, msg_id)["id"],),
+                ).fetchone()[0]
+                self.assertEqual(summary_count, 0)
+        for leaked in (
+            "leak_chat_id", "leak_peer_id", "leak_data_chat_id", "leak_data_private",
+            "leak_row_private", "leak_bad_post_type", "leak_data_none_group",
+            "leak_row_none_group", "leak_content_wrong_group",
+        ):
+            self.assertEqual(self.query("search", query=leaked)["results"], [])
+
+    async def test_forward_sender_nickname_is_excluded_from_search(self):
+        self.onebot.call.side_effect = [
+            {"status": "ok", "retcode": 0, "data": {"messages": [
+                {"content": [segment("text", text="searchable forward payload")],
+                 "sender": {"card": "UniqueSenderCard999", "nickname": "UniqueSenderNick888", "user_id": 4001},
+                 "message_format": "array", "message_type": "group"},
+            ]}},
+        ]
+        await self.message(179, segment("forward", id="nick_fts_check"), group=GROUP + 1)
+        self.assertTrue(await self.bridge._forward_next())
+        detail = self.get(179, group=GROUP + 1)
+        self.assertEqual(detail["forwards"][0]["nodes"][0]["sender_label"], "UniqueSenderCard999")
+        self.assertEqual(len(self.query("search", query="searchable forward payload")["results"]), 1)
+        self.assertEqual(self.query("search", query="UniqueSenderCard999")["results"], [])
+        self.assertEqual(self.query("search", query="UniqueSenderNick888")["results"], [])
+
+    async def test_forward_expansion_has_no_truncated_attr_and_verified_by_check_constraint(self):
+        self.assertFalse(hasattr(ForwardExpansion, "truncated"))
+        await self.message(180, segment("forward", id="check_constraint_fixture"))
+        self.onebot.call.side_effect = [forward_page(node(segment("text", text="ok")))]
+        self.assertTrue(await self.bridge._forward_next())
+        fwd_id = self.store.db.execute(
+            "SELECT id FROM qq_forwards WHERE message_id = ?",
+            (self.store.message_by_qq(GROUP, 180)["id"],),
+        ).fetchone()[0]
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.db.execute("UPDATE qq_forwards SET verified_by = 'invalid' WHERE id = ?", (fwd_id,))
+        self.store.db.rollback()
+        for allowed in (None, "response", "request"):
+            with self.store.transaction():
+                self.store.db.execute("UPDATE qq_forwards SET verified_by = ? WHERE id = ?", (allowed, fwd_id))
 
     async def test_forward_limits_and_legacy_media_status_do_not_interfere(self):
         self.config.archive.update(forward_max_depth=1, forward_max_nodes=2, forward_max_bytes=1024)
